@@ -1241,42 +1241,5 @@ const runScan = async (
   };
 };
 
-let automaticScanRunning = false;
-let automaticScanRequestedWhileRunning = false;
-
-/**
- * Fork: background scan of the default locations (downloads path, Steam
- * libraries). Adds confidently identified games and links executables
- * without asking; uncertain matches are skipped. A request that arrives
- * while a scan is running (e.g. an archive finished extracting) runs once
- * more afterwards instead of being dropped.
- */
-export const runAutomaticLibraryScan = async (): Promise<void> => {
-  if (automaticScanRunning || inflightScans.size > 0) {
-    automaticScanRequestedWhileRunning = true;
-    return;
-  }
-  automaticScanRunning = true;
-  automaticScanRequestedWhileRunning = false;
-
-  try {
-    const result = await AchievementWatcherManager.runBatch(() =>
-      runScan({ cancelled: false }, [], true, true, true)
-    );
-    logger.info(
-      `[ScanInstalledGames] Automatic scan added ${result.addedGames.length} and linked ${result.linkedGames.length} games`
-    );
-  } catch (error) {
-    logger.error("[ScanInstalledGames] Automatic scan failed:", error);
-  } finally {
-    automaticScanRunning = false;
-  }
-
-  if (automaticScanRequestedWhileRunning) {
-    automaticScanRequestedWhileRunning = false;
-    await runAutomaticLibraryScan();
-  }
-};
-
 registerEvent("scanInstalledGames", scanInstalledGames);
 registerEvent("cancelScanInstalledGames", cancelScanInstalledGames);
