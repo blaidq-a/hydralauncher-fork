@@ -11974,7 +11974,10 @@ body::after {
 
 /* Achievement notification */
 @keyframes ab-notif { 0%, 100% { box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 14px rgba(46, 230, 214, 0.25); } 50% { box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 30px rgba(46, 230, 214, 0.55); } }
-.achievement-notification__outer-container { --t-notif-radius: 12px; animation: content-in 450ms ease-in-out, content-wait 450ms ease-in-out 450ms, content-expand 450ms ease-in-out 900ms, ab-notif 3s ease-in-out 1350ms infinite; }
+.achievement-notification__outer-container { --t-notif-radius: 12px; }
+/* The pulse sits on the inner container, so Hydra's own entrance animation
+   on the outer container is left alone. */
+.achievement-notification__container { animation: ab-notif 3s ease-in-out 1350ms infinite; }
 
 /* Respect the system's reduce-motion setting: stop this theme's own
    decorative motion, but leave Hydra's loading spinners alone. */
@@ -11983,7 +11986,8 @@ body::after {
   .setup-modal__progress-fill,
   body::before,
   body::after,
-  .button--primary {
+  .button--primary,
+  .achievement-notification__container {
     animation: none !important;
   }
 }

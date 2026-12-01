@@ -18,4 +18,14 @@ describe("compareVersions", () => {
     assert.equal(compareVersions("4.4.1-fork.2", "4.4.0"), 1);
     assert.equal(compareVersions("4.4.0-beta", "4.4.0"), 0);
   });
+
+  it("compares a fourth part for fork-only releases", () => {
+    assert.equal(compareVersions("4.4.3.1", "4.4.3"), 1);
+    assert.equal(compareVersions("4.4.3", "4.4.3.0"), 0);
+    assert.equal(compareVersions("4.4.3.2", "4.4.3.10"), -1);
+    assert.equal(compareVersions("4.4.4", "4.4.3.9"), 1);
+    assert.equal(compareVersions("4.4.3", "4.4.2"), 1);
+    assert.equal(compareVersions("v4.4.3-1", "4.4.3"), 1);
+    assert.equal(compareVersions("4.4.3-2", "4.4.3-1"), 1);
+  });
 });

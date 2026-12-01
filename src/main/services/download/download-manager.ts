@@ -76,7 +76,6 @@ import { AllDebridClient } from "./all-debrid";
 import { getDebridRootFolderName, isZipDownloadUrl } from "./debrid-files";
 import { getRangeSizeForRequestBudget } from "./parallel-range-download";
 import {
-  DEFAULT_DOWNLOAD_USER_AGENT,
   JsHttpDownloader,
   type JsHttpDownloaderOptions,
   type JsHttpDownloaderStatus,
@@ -100,6 +99,7 @@ import {
 } from "./download-parts";
 import { assertMultipartHosterDownloadsEnabled } from "./multipart-hoster-feature";
 import { describeErrorCause } from "@main/helpers/download-error-handler";
+import { browserUserAgent } from "@main/helpers/browser-user-agent";
 import {
   DISK_SPACE_CHECK_INTERVAL_MS,
   getDownloadDiskSpace,
@@ -2854,7 +2854,7 @@ export class DownloadManager {
       (key) => key.toLowerCase() === "user-agent"
     );
     if (!hasUserAgentHeader) {
-      headers["User-Agent"] = DEFAULT_DOWNLOAD_USER_AGENT;
+      headers["User-Agent"] = browserUserAgent;
     }
 
     const hasAcceptEncoding = Object.keys(headers).some(
@@ -3586,7 +3586,13 @@ export class DownloadManager {
           url: options.url,
           savePath: options.savePath,
           filename: options.filename,
-          headers: options.headers,
+          // Fork: aria2 would otherwise send "aria2/1.37.0", which hosters may
+          // refuse; use the same browser User-Agent as the JS engine.
+          headers: Object.keys(options.headers ?? {}).some(
+            (key) => key.toLowerCase() === "user-agent"
+          )
+            ? options.headers
+            : { ...options.headers, "User-Agent": browserUserAgent },
           connections:
             options.allowParallelRanges === false
               ? 1

@@ -11924,14 +11924,27 @@ textarea:focus-visible,
   box-shadow: inset 0 1px 0 rgba(200, 204, 255, 0.06);
 }
 
-/* Slowly drifting aurora */
+/* Slowly drifting aurora: a fixed layer moved with transform, so it stays on
+   the compositor instead of repainting the window every frame. */
 @keyframes ob-drift {
-  0%, 100% { background-position: 0% 0%, 100% 0%, 0 0; }
-  50% { background-position: 30% 10%, 70% 20%, 0 0; }
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(6%, 4%, 0); }
 }
 
 body {
-  background-size: 160% 160%, 160% 160%, auto;
+  background: #08090d;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: -15%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(1100px 700px at 15% 0%, rgba(124, 124, 255, 0.14), transparent 60%),
+    radial-gradient(900px 600px at 100% 25%, rgba(167, 139, 250, 0.06), transparent 60%);
+  will-change: transform;
   animation: ob-drift 30s ease-in-out infinite;
 }
 
@@ -11941,7 +11954,8 @@ body {
   background:
     linear-gradient(rgba(10, 11, 17, 0.78), rgba(10, 11, 17, 0.78)) padding-box,
     conic-gradient(from var(--t-angle), transparent 0deg, #7c7cff 60deg, #a78bfa 110deg, transparent 170deg, transparent 360deg) border-box;
-  animation: t-spin 6s linear infinite;
+  /* Stepped (~15 fps): the animated angle repaints the rim each step */
+  animation: t-spin 9s steps(135) infinite;
 }
 
 .title-bar__brand h4 {
@@ -11957,7 +11971,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .download-group__progress-fill,
   .setup-modal__progress-fill,
-  body,
+  body::before,
   .hero-panel {
     animation: none !important;
   }

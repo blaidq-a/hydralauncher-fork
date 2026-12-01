@@ -12027,7 +12027,8 @@ body::before {
   background:
     conic-gradient(from var(--t-angle), rgba(77, 163, 255, 0.28), transparent 70deg, transparent 360deg),
     repeating-radial-gradient(circle, transparent 0 47px, rgba(77, 163, 255, 0.16) 47px 48px);
-  animation: t-spin 5s linear infinite;
+  /* Stepped (~15 fps): the animated angle repaints the rim each step */
+  animation: t-spin 8s steps(120) infinite;
 }
 
 

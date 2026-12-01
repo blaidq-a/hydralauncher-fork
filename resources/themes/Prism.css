@@ -11963,7 +11963,8 @@ textarea:focus-visible,
   background:
     linear-gradient(rgba(10, 10, 16, 0.8), rgba(10, 10, 16, 0.8)) padding-box,
     conic-gradient(from var(--t-angle), #7dd3fc, #a5b4fc, #f0abfc, #fda4af, #fde68a, #86efac, #7dd3fc) border-box;
-  animation: t-spin 8s linear infinite;
+  /* Stepped (~15 fps): the animated angle repaints the rim each step */
+  animation: t-spin 12s steps(180) infinite;
 }
 
 /* Holographic foil sweeping over cards on hover, like a trading card */

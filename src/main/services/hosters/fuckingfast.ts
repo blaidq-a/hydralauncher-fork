@@ -2,10 +2,8 @@ import axios from "axios";
 import { BrowserWindow } from "electron";
 import { setTimeout as sleep } from "node:timers/promises";
 import { logger } from "@main/services";
-import { HOSTER_USER_AGENT } from "./hoster-user-agent.js";
+import { browserUserAgent } from "@main/helpers/browser-user-agent";
 import { isMultipartHosterDownloadsEnabled } from "../download/multipart-hoster-feature";
-
-export { HOSTER_USER_AGENT } from "./hoster-user-agent.js";
 
 export async function extractHosterFilename(
   url: string,
@@ -22,7 +20,7 @@ export async function extractHosterFilename(
     try {
       const response = await axios.head(directUrl, {
         timeout: 10000,
-        headers: { "User-Agent": HOSTER_USER_AGENT },
+        headers: { "User-Agent": browserUserAgent },
       });
 
       const contentDisposition = response.headers["content-disposition"];
@@ -270,7 +268,7 @@ export class FuckingFastApi {
     try {
       logger.log(`[FuckingFast] Starting download link extraction for: ${url}`);
       const response = await axios.get(url, {
-        headers: { "User-Agent": HOSTER_USER_AGENT },
+        headers: { "User-Agent": browserUserAgent },
         timeout: 30000,
       });
 

@@ -11980,7 +11980,7 @@ body::before {
 
 /* An engineering title block in the bottom-right corner */
 body::after {
-  content: "HYDRA LAUNCHER\A SHEET 01 / 01   SCALE 1:1\A DRAWN: BLAIDQ";
+  content: "HYDRA LAUNCHER\A SHEET 01 / 01   SCALE 1:1\A DRAWN: HYDRA";
   white-space: pre;
   position: fixed;
   z-index: -1;

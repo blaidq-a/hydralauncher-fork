@@ -11993,7 +11993,8 @@ body::after {
   background:
     linear-gradient(rgba(12, 7, 24, 0.78), rgba(12, 7, 24, 0.78)) padding-box,
     conic-gradient(from var(--t-angle), transparent 0deg, #c084fc 70deg, #f472b6 130deg, transparent 190deg, transparent 360deg) border-box;
-  animation: t-spin 7s linear infinite;
+  /* Stepped (~15 fps): the animated angle repaints the rim each step */
+  animation: t-spin 10s steps(150) infinite;
 }
 
 .sidebar__menu-item {
