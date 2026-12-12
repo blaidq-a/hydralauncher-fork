@@ -511,6 +511,9 @@ fn clamp_progress(progress: f64) -> f64 {
 struct State {
     options: Option<Options>,
     attempt: Option<CancellationToken>,
+    // Fork: set when cancel(true) deletes the partial file, so winding-down
+    // range workers don't write the old range state back.
+    discard: Option<DiscardFlag>,
     resolved_filename: Option<String>,
     output_file: Option<PathBuf>,
 
@@ -738,7 +741,7 @@ impl HttpDownloader {
         let result = async {
             loop {
                 let token = CancellationToken::new();
-                let options = {
+                let (options, discard) = {
                     let mut s = self.lock();
                     if s.is_paused {
                         return Ok(());
@@ -747,12 +750,13 @@ impl HttpDownloader {
                         return Ok(());
                     };
                     s.attempt = Some(token.clone());
+                    let discard = s.discard.get_or_insert_with(DiscardFlag::default).clone();
                     s.phase = Phase::Active;
                     s.is_downloading = true;
                     s.is_stall_retry = false;
                     s.pending_read_since = None;
                     s.attempt_bytes_received = 0;
-                    options
+                    (options, discard)
                 };
                 let stall = self.start_stall_detection(token.clone());
                 let attempt = async {
@@ -784,6 +788,7 @@ impl HttpDownloader {
                         options.save_path.clone(),
                         used_fallback,
                         token.clone(),
+                        discard.clone(),
                     ))
                     .await
                 }
@@ -1141,6 +1146,7 @@ impl HttpDownloader {
         save_path: PathBuf,
         used_fallback: bool,
         token: CancellationToken,
+        discard: DiscardFlag,
     ) -> Result<(), Fail> {
         let options = self.lock().options.clone().ok_or(Fail::Aborted)?;
         if let Some(saved) = self.lock().saved_range_state.clone()
@@ -1284,6 +1290,7 @@ impl HttpDownloader {
                             options.max_parallel_ranges.unwrap_or(usize::MAX)
                         },
                         token: token.clone(),
+                        discard: discard.clone(),
                         throttle: options
                             .throttle
                             .clone()
@@ -1311,7 +1318,8 @@ impl HttpDownloader {
                                 .parallel_range_connections
                                 .unwrap_or(PARALLEL_RANGE_COUNT);
                             if requested > PARALLEL_RANGE_COUNT {
-                                let cap = (s.parallel_connection_cap.unwrap_or(requested) / 2).max(1);
+                                let cap =
+                                    (s.parallel_connection_cap.unwrap_or(requested) / 2).max(1);
                                 s.parallel_connection_cap = Some(cap);
                                 log::info!(
                                     "[JsHttpDownloader] Parallel ranges failed; retrying with {cap} connections"
@@ -1353,9 +1361,9 @@ impl HttpDownloader {
                     s.reset_speed_tracking();
                     build_request_headers(&s, &header_pairs(&request_headers), next_byte)
                 };
-                return Box::pin(
-                    self.execute(url, headers, actual, next_byte, save_path, false, token),
-                )
+                return Box::pin(self.execute(
+                    url, headers, actual, next_byte, save_path, false, token, discard,
+                ))
                 .await;
             }
             if response.status() == StatusCode::PARTIAL_CONTENT && !full_range_response {
@@ -1724,6 +1732,7 @@ impl HttpDownloader {
             connections,
             max_ranges,
             token,
+            discard,
             throttle,
             before_complete,
         } = job;
@@ -1796,6 +1805,7 @@ impl HttpDownloader {
             headers,
             validator,
             total,
+            discard,
         });
         let result = async {
             shared.persist().await?;
@@ -2031,60 +2041,62 @@ impl HttpDownloader {
         let mut buffer: Vec<u8> = Vec::new();
         let mut flushed: u64 = 0;
         let result: Result<(), Fail> = async {
-        loop {
-            self.lock()
-                .pending_range_reads
-                .insert(start, Instant::now());
-            let chunk = tokio::select! {
-                c = response.chunk() => c.map_err(network),
-                _ = token.cancelled() => Err(Fail::Aborted),
-            };
-            self.lock().pending_range_reads.remove(&start);
-            let Some(chunk) = chunk? else { break };
-            if received + chunk.len() as u64 > expected {
-                return Err(Fail::RangeUnsupported(
-                    "The server sent more data than the requested byte range".into(),
-                ));
-            }
-            if !self.lock().is_paused {
-                throttle.wait(chunk.len(), token).await;
-            }
-            if token.is_cancelled() {
-                return Err(Fail::Aborted);
-            }
-            // Fork: batch writes (a write per network chunk was a syscall
-            // and a lock per ~16 KiB across every connection).
-            buffer.extend_from_slice(&chunk);
-            received += chunk.len() as u64;
-            if buffer.len() >= FORK_WRITE_BUFFER {
-                shared.write_at(start + flushed, std::mem::take(&mut buffer)).await?;
-                flushed = received;
-            }
-            {
-                let mut s = self.lock();
-                s.url_refresh_attempted = false;
-                s.attempt_bytes_received += chunk.len() as u64;
-                s.bytes_downloaded += chunk.len() as u64;
-                s.is_reconnecting = false;
-                s.update_speed();
-            }
-            let due = {
-                let mut last = shared.last_checkpoint.lock().unwrap();
-                if last.elapsed() >= RANGE_CHECKPOINT_INTERVAL {
-                    *last = Instant::now();
-                    true
-                } else {
-                    false
+            loop {
+                self.lock()
+                    .pending_range_reads
+                    .insert(start, Instant::now());
+                let chunk = tokio::select! {
+                    c = response.chunk() => c.map_err(network),
+                    _ = token.cancelled() => Err(Fail::Aborted),
+                };
+                self.lock().pending_range_reads.remove(&start);
+                let Some(chunk) = chunk? else { break };
+                if received + chunk.len() as u64 > expected {
+                    return Err(Fail::RangeUnsupported(
+                        "The server sent more data than the requested byte range".into(),
+                    ));
                 }
-            };
-            if due {
-                shared.persist().await?;
+                if !self.lock().is_paused {
+                    throttle.wait(chunk.len(), token).await;
+                }
+                if token.is_cancelled() {
+                    return Err(Fail::Aborted);
+                }
+                // Fork: batch writes (a write per network chunk was a syscall
+                // and a lock per ~16 KiB across every connection).
+                buffer.extend_from_slice(&chunk);
+                received += chunk.len() as u64;
+                if buffer.len() >= FORK_WRITE_BUFFER {
+                    shared
+                        .write_at(start + flushed, std::mem::take(&mut buffer))
+                        .await?;
+                    flushed = received;
+                }
+                {
+                    let mut s = self.lock();
+                    s.url_refresh_attempted = false;
+                    s.attempt_bytes_received += chunk.len() as u64;
+                    s.bytes_downloaded += chunk.len() as u64;
+                    s.is_reconnecting = false;
+                    s.update_speed();
+                }
+                let due = {
+                    let mut last = shared.last_checkpoint.lock().unwrap();
+                    if last.elapsed() >= RANGE_CHECKPOINT_INTERVAL {
+                        *last = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if due {
+                    shared.persist().await?;
+                }
+                if token.is_cancelled() {
+                    return Err(Fail::Aborted);
+                }
             }
-            if token.is_cancelled() {
-                return Err(Fail::Aborted);
-            }
-        }
-        Ok(())
+            Ok(())
         }
         .await;
         // Fork: keep what arrived, also when the range stopped early.
@@ -2154,6 +2166,10 @@ impl HttpDownloader {
         s.pending_read_since = None;
         if let Some(token) = s.attempt.take() {
             token.cancel();
+        }
+        // Fork: before the files go, so no later checkpoint recreates them.
+        if delete_file && let Some(discard) = s.discard.take() {
+            discard.set();
         }
         if delete_file
             && s.phase != Phase::Complete
@@ -2242,8 +2258,21 @@ struct ParallelRanges {
     connections: usize,
     max_ranges: usize,
     token: CancellationToken,
+    discard: DiscardFlag,
     throttle: Arc<Throttle>,
     before_complete: Option<BeforeComplete>,
+}
+
+// Fork: shared "this download was cancelled and deleted" flag. A checkpoint
+// holds the lock while it saves, so it either finishes before cancel deletes
+// the range state or sees the flag and saves nothing.
+#[derive(Clone, Default)]
+struct DiscardFlag(Arc<Mutex<bool>>);
+
+impl DiscardFlag {
+    fn set(&self) {
+        *self.0.lock().unwrap() = true;
+    }
 }
 
 struct RangeShared {
@@ -2266,6 +2295,7 @@ struct RangeShared {
     headers: HeaderMap,
     validator: String,
     total: u64,
+    discard: DiscardFlag,
 }
 
 impl RangeShared {
@@ -2327,6 +2357,10 @@ impl RangeShared {
         let _serial = self.checkpoint.lock().await;
         let snapshot = self.state.lock().unwrap().clone();
         self.sync_without_file_lock().await?;
+        let discarded = self.discard.0.lock().unwrap();
+        if *discarded {
+            return Ok(());
+        }
         range_state::save(&self.path, &snapshot).map_err(Fail::Other)
     }
 
