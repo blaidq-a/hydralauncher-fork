@@ -84,6 +84,13 @@ pub fn read(file: &Path) -> Result<Option<RangeState>, String> {
         }
         Err(_) => return Err(INVALID.into()),
     };
+    // Fork: an empty partial holds nothing to keep, so stale ranges (left by
+    // an older build's cancel race) are dropped and the download starts over
+    // instead of failing on every start.
+    if file_meta.is_file() && file_meta.len() == 0 {
+        remove(file);
+        return Ok(None);
+    }
     let state: RangeState = serde_json::from_str(&text).map_err(|_| INVALID.to_string())?;
     let valid_header = state.version == 1
         && state.total > 0
