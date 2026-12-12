@@ -112,7 +112,7 @@ $version = [regex]::Match($manifest, '(?ms)^\[workspace\.metadata\.hydra\][^\[]*
 if (-not $version) { throw "no version under [workspace.metadata.hydra] in Cargo.toml" }
 $commit = (& git -C $repo rev-parse --short HEAD 2>$null)
 $commit = if ($LASTEXITCODE -eq 0 -and $commit) { $commit.Trim() } else { "local" }
-$name = "Hydra-Neo-$version-$commit-windows-x64"
+$name = "Hydra-Fork-$version-$commit-windows-x64" # Fork
 $stage = Join-Path $OutDir $name
 $app = Join-Path $stage "Hydra"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
