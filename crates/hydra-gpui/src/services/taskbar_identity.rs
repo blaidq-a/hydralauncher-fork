@@ -10,7 +10,7 @@ pub(crate) use windows_impl::initialize;
 /// desktop file Hydra's packages install, without `.desktop`. KWin finds a
 /// window's icon by that name alone (the Electron app's is `hydralauncher`).
 #[cfg_attr(windows, allow(dead_code))]
-pub(crate) const APP_ID: &str = "hydra-neo";
+pub(crate) const APP_ID: &str = "hydra-fork"; // Fork: not the official app's id
 
 pub(crate) fn open_window<V: Render + 'static>(
     cx: &mut App,

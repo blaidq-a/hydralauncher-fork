@@ -18,7 +18,9 @@ pub fn native_user_data() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("HYDRA_USER_DATA") {
         return Some(PathBuf::from(path));
     }
-    platform_config_dir().map(|dir| dir.join("hydralauncher-native"))
+    // Fork: its own folder, so it never shares data or the single-instance
+    // lock with an official Hydra install.
+    platform_config_dir().map(|dir| dir.join("hydralauncher-fork-native"))
 }
 
 /// `hydra-db`, or `hydra-db-staging` when the API URL says staging.

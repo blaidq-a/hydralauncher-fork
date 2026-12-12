@@ -48,6 +48,11 @@ pub struct Config {
     pub releases_feed: Option<String>,
 }
 
+// Fork: updates come from the fork's GitHub releases, signed with the fork's
+// key, unless the build or the environment says otherwise.
+const FORK_FEED_URL: &str = "https://github.com/blaidq-a/hydralauncher-fork/releases/latest/download";
+const FORK_PUBLIC_KEY: &str = "l3RQCOOW2aJFLEksfgdIsQzfmqeL5ub7r3915YUg3BE=";
+
 fn configured(name: &str, built: &str) -> Option<String> {
     let value = std::env::var(name).unwrap_or_else(|_| built.to_string());
     let value = value.trim().to_string();
@@ -59,11 +64,13 @@ impl Config {
         let feed_url = configured(
             "HYDRA_UPDATE_FEED_URL",
             env!("HYDRA_BUILD_HYDRA_UPDATE_FEED_URL"),
-        );
+        )
+        .or_else(|| Some(FORK_FEED_URL.to_string()));
         let key = configured(
             "HYDRA_UPDATE_PUBLIC_KEY",
             env!("HYDRA_BUILD_HYDRA_UPDATE_PUBLIC_KEY"),
-        );
+        )
+        .or_else(|| Some(FORK_PUBLIC_KEY.to_string()));
         let releases_url = configured(
             "HYDRA_UPDATE_RELEASES_URL",
             env!("HYDRA_BUILD_HYDRA_UPDATE_RELEASES_URL"),
@@ -71,11 +78,9 @@ impl Config {
         let releases_feed = match std::env::var("HYDRA_UPDATE_RELEASES_FEED") {
             Ok(url) if url.trim() == "off" => None,
             Ok(url) if !url.trim().is_empty() => Some(url.trim().to_string()),
-            _ => {
-                let api = hydra_core::config::api_url();
-                let api = api.trim().trim_end_matches('/');
-                (!api.is_empty()).then(|| format!("{api}/neo/releases"))
-            }
+            // Fork: no official `/neo/releases` feed; official builds would
+            // replace the fork.
+            _ => None,
         };
         Ok(Config {
             releases_feed,
@@ -221,7 +226,7 @@ impl Release {
 /// download can take minutes), 30 s per read and connect.
 pub fn client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
-        .user_agent(concat!("HydraNeo-Updater/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("HydraFork-Updater/", env!("CARGO_PKG_VERSION"))) // Fork
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(30))
         .build()
