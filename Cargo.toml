@@ -13,8 +13,9 @@ publish = false
 # it (the API, the updater), hydra-gpui stamps it into the Windows
 # executable and tools/package names the packages after it. The Release
 # workflow ships this version.
+# Fork: fork releases bump the patch (5.0.1, 5.0.2, ...).
 [workspace.metadata.hydra]
-version = "5.0.1" # Fork: patch bumps for fork releases
+version = "5.0.1"
 
 [workspace.dependencies]
 gpui = { package = "gpui-ce", version = "0.3.0" }
