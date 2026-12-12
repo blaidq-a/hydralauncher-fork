@@ -309,7 +309,13 @@ impl GamePage {
                     20.0,
                     frost.clone(),
                     hero_bounds.clone(),
-                    if themed { black(0.0) } else { black(0.5) },
+                    // Fork: the theme's color over the frost, not under it
+                    match slot.filter(|_| themed) {
+                        Some(slot) => {
+                            crate::custom_theme::apply::background_color(slot).unwrap_or(black(0.0))
+                        }
+                        None => black(0.5),
+                    },
                     8.0,
                 )
                 .when(!themed, |d| {
@@ -1051,9 +1057,12 @@ impl GamePage {
         }
         // .game-details__hero-panel > .hero-panel: blur(10px), rgba(0,0,0,.6)
         // (a theme's own background replaces the tint; the blur stays)
+        // Fork: the theme's color is the tint (as the element's own background
+        // it sat under the frost, so a light cover washed the panel out)
         let tint =
             if crate::custom_theme::apply::has_background(crate::custom_theme::slot::HERO_PANEL) {
-                black(0.0)
+                crate::custom_theme::apply::background_color(crate::custom_theme::slot::HERO_PANEL)
+                    .unwrap_or(black(0.0))
             } else {
                 black(0.6)
             };
