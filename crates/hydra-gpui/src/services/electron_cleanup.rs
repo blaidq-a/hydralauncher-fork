@@ -18,8 +18,18 @@
 //! it installed, it is never tried again (`electron-cleanup.json` in the data
 //! folder).
 
+// Fork: see `start`.
+const FORK_DISABLED: bool = true;
+
 /// Starts the cleanup on a background thread. Installed builds only.
 pub fn start() {
+    // Fork: never remove an Electron install. On a fork user's PC that is the
+    // Electron fork (often next to other files under `Programs\Hydra`); people
+    // uninstall it themselves when they want to.
+    if FORK_DISABLED {
+        log::info!("Electron app cleanup: disabled in the fork");
+        return;
+    }
     #[cfg(windows)]
     {
         if !super::deeplink::installed() {
