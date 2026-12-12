@@ -1347,11 +1347,19 @@ impl DownloadsPage {
         label: Option<SharedString>,
         enabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let fg = if primary {
+        // Fork: a custom theme styles these like its buttons (`.button--primary`
+        // / `--outline`); natively they are drawn by hand
+        let slot = if primary {
+            crate::custom_theme::slot::BUTTON_PRIMARY
+        } else {
+            crate::custom_theme::slot::BUTTON_OUTLINE
+        };
+        let native_fg = if primary {
             hex(0x000000)
         } else {
             hex(theme::MUTED)
         };
+        let fg = crate::custom_theme::apply::text_color(slot).unwrap_or(native_fg);
         div()
             .id(id)
             .h(px(34.))
@@ -1372,12 +1380,18 @@ impl DownloadsPage {
             })
             .transitions(|t| t.bg(millis(200).with_easing(ease)))
             .when(enabled, |d| {
-                d.hover(move |s| s.bg(if primary { hex(0xdadbe1) } else { white(0.1) }))
-                    .active(|s| s.opacity(theme::ACTIVE_OPACITY))
-                    .cursor_pointer()
+                d.hover(move |s| {
+                    crate::custom_theme::apply::hover(
+                        s.bg(if primary { hex(0xdadbe1) } else { white(0.1) }),
+                        slot,
+                    )
+                })
+                .active(|s| s.opacity(theme::ACTIVE_OPACITY))
+                .cursor_pointer()
             })
             .when(enabled, focus::keyboard_button)
             .when(!enabled, |d| d.opacity(theme::DISABLED_OPACITY))
+            .map(|d| crate::custom_theme::apply::surface(d, slot, 8.))
             .children(glyph.map(|g| svg().path(icon(g)).size(px(16.)).text_color(fg)))
             .children(label.map(|l| {
                 div()
