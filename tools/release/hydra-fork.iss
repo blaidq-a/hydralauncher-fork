@@ -1,4 +1,4 @@
-﻿; Fork: per-user installer for the Hydra fork (Inno Setup 6).
+; Fork: per-user installer for the Hydra fork (Inno Setup 6).
 ; Build: ISCC.exe /DAppVersion=5.0.1 /DSourceDir=<unzipped package>\Hydra /DOutputDir=<dir> tools\release\hydra-fork.iss
 ; Installs into %LOCALAPPDATA%\Programs\Hydra Fork (no admin), next to the
 ; official "Hydra Neo" folder rather than over it. The in-app updater updates
@@ -39,6 +39,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
+ShowLanguageDialog=auto
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -56,4 +57,32 @@ Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent; Check: not OneClick
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: OneClick
+
+[Code]
+// The Electron fork's updater runs the release's setup with /S (NSIS's
+// silent switch): install with no questions and start the app, so its
+// one-click update moves those users to this version.
+function OneClick: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/S') = 0 then
+      Result := True;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := OneClick;
+end;
+
+// the Ready and Finished pages can't be skipped: press Next on them once
+// they are shown (a posted BM_CLICK)
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if OneClick and ((CurPageID = wpReady) or (CurPageID = wpFinished)) then
+    PostMessage(WizardForm.NextButton.Handle, $00F5, 0, 0);
+end;
