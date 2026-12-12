@@ -25,11 +25,14 @@ pub enum Downloader {
     ArchiveOrg = 14,
     Epic = 15,
     FileKeeper = 16,
+    // Fork: hosters the fork added (same numbers as the Electron fork's records).
+    MegaDB = 100,
+    Buzzheavier = 101,
 }
 
 impl Downloader {
     /// Every downloader, in numeric order.
-    pub const ALL: [Downloader; 16] = [
+    pub const ALL: [Downloader; 18] = [
         Downloader::RealDebrid,
         Downloader::Torrent,
         Downloader::Gofile,
@@ -46,6 +49,8 @@ impl Downloader {
         Downloader::ArchiveOrg,
         Downloader::Epic,
         Downloader::FileKeeper,
+        Downloader::MegaDB,
+        Downloader::Buzzheavier,
     ];
 
     pub fn from_i64(value: i64) -> Option<Self> {
@@ -71,8 +76,49 @@ impl Downloader {
             Downloader::ArchiveOrg => "Archive.org",
             Downloader::Epic => "Epic Games",
             Downloader::FileKeeper => "FileKeeper",
+            Downloader::MegaDB => "MegaDB",
+            Downloader::Buzzheavier => "Buzzheavier",
         }
     }
+}
+
+// Fork: true when `host` is `domain` or one of its subdomains.
+fn has_host(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+// Fork: MegaDB and Buzzheavier links (buzzheavier's mirrors included, as in
+// the Electron fork's hoster-routing.ts).
+fn fork_downloader_for_uri(uri: &str) -> Option<Downloader> {
+    let host = uri_host(uri)?;
+    if has_host(&host, "megadb.net") || has_host(&host, "megadb.xyz") {
+        return Some(Downloader::MegaDB);
+    }
+    const BUZZHEAVIER: [&str; 5] = [
+        "buzzheavier.com",
+        "bzzhr.to",
+        "bzzhr.co",
+        "fuckingfast.net",
+        "flashbang.sh",
+    ];
+    if BUZZHEAVIER.iter().any(|domain| has_host(&host, domain)) {
+        return Some(Downloader::Buzzheavier);
+    }
+    None
+}
+
+// Fork: the lower-case host of an http(s) link.
+fn uri_host(uri: &str) -> Option<String> {
+    let rest = uri
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| uri.trim().strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 const REAL_DEBRID_HOSTS: [&str; 2] = ["https://1fichier.com", "https://mediafire.com"];
@@ -80,6 +126,9 @@ const REAL_DEBRID_HOSTS: [&str; 2] = ["https://1fichier.com", "https://mediafire
 /// The downloaders that can fetch a link.
 pub fn downloaders_for_uri(uri: &str) -> Vec<Downloader> {
     use Downloader::*;
+    if let Some(downloader) = fork_downloader_for_uri(uri) {
+        return vec![downloader];
+    }
     if uri.starts_with("https://gofile.io") {
         return vec![Gofile];
     }

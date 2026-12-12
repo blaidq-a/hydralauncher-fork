@@ -4,7 +4,7 @@
 //! multi-part hoster feature off, the link is read from the page HTML (the
 //! legacy path).
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -24,33 +24,17 @@ pub const WINDOW_IDLE_CLOSE: Duration = Duration::from_millis(60_000);
 /// The partition the hidden page keeps its cookies in.
 pub const PARTITION: &str = "persist:hydra-fuckingfast";
 
-/// The hidden browser page. Calls arrive one at a time.
-pub trait Browser: Send + Sync {
-    /// Opens the page if needed (cancelling an idle close) and navigates.
-    fn load(&self, url: String) -> oneshot::Receiver<Result<(), String>>;
-    /// Runs `script` in the page; the result as JSON text.
-    fn eval(&self, script: String) -> oneshot::Receiver<Result<String, String>>;
-    /// Destroys the page.
-    fn close(&self);
-    /// Closes the page after `after` unless it is used again.
-    fn close_when_idle(&self, after: Duration);
-}
-
-fn browser_slot() -> &'static RwLock<Option<Arc<dyn Browser>>> {
-    static SLOT: OnceLock<RwLock<Option<Arc<dyn Browser>>>> = OnceLock::new();
-    SLOT.get_or_init(|| RwLock::new(None))
-}
+// Fork: the trait and the page registry moved to browser.rs (shared with
+// MegaDB); FuckingFast keeps its own partition.
+pub use super::browser::Browser;
 
 /// The app installs its webview here at startup.
 pub fn set_browser(browser: Arc<dyn Browser>) {
-    *browser_slot().write().unwrap_or_else(|e| e.into_inner()) = Some(browser);
+    super::browser::set_browser(PARTITION, browser);
 }
 
 fn browser() -> Option<Arc<dyn Browser>> {
-    browser_slot()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    super::browser::browser(PARTITION)
 }
 
 /// One hidden page serves every link, so requests run one at a time.

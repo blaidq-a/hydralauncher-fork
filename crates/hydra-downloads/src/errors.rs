@@ -44,9 +44,12 @@ pub mod key {
     pub const TORBOX_LINK_UNAVAILABLE: &str = "download_error_torbox_link_unavailable";
     pub const NETWORK_UNREACHABLE: &str = "download_error_network_unreachable";
     pub const NETWORK_CERTIFICATE_REJECTED: &str = "download_error_network_certificate_rejected";
+    // Fork: the fork's hosters.
+    pub const BUZZHEAVIER_RESOLVE_FAILED: &str = "download_error_buzzheavier_resolve_failed";
+    pub const MEGADB_RESOLVE_FAILED: &str = "download_error_megadb_resolve_failed";
 
     /// Every key this crate produces.
-    pub const ALL: [&str; 38] = [
+    pub const ALL: [&str; 40] = [
         NOT_CACHED_ON_REAL_DEBRID,
         REAL_DEBRID_TORRENT_NOT_READY,
         REAL_DEBRID_LINKS_NOT_READY,
@@ -85,6 +88,8 @@ pub mod key {
         TORBOX_LINK_UNAVAILABLE,
         NETWORK_UNREACHABLE,
         NETWORK_CERTIFICATE_REJECTED,
+        BUZZHEAVIER_RESOLVE_FAILED,
+        MEGADB_RESOLVE_FAILED,
     ];
 }
 

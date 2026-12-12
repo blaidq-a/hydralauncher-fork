@@ -27,6 +27,10 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(15_000);
 const DEFAULT_REAL_DEBRID_CONNECTIONS: usize = 4;
 const REAL_DEBRID_MAX_CONNECTIONS: usize = 8;
 const GOFILE_RANGE_SIZE: u64 = crate::http::MAX_PARALLEL_RANGE_SIZE;
+// Fork: connections and range size for the fork's hosters (Electron fork values).
+const FORK_HOSTER_CONNECTIONS: usize = 16;
+const BUZZHEAVIER_CONNECTIONS: usize = 32;
+const FORK_HOSTER_RANGE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// A download's direct link, file name and HTTP options.
 #[derive(Clone, Debug, Default)]
@@ -306,6 +310,27 @@ impl Manager {
             Downloader::TorBox => Some(self.torbox_options(download).await?),
             Downloader::Hydra => return Err(DlError::msg(key::NOT_CACHED_ON_HYDRA)),
             Downloader::Torrent | Downloader::Epic => None,
+            // Fork: the fork's hosters.
+            Downloader::MegaDB | Downloader::Buzzheavier => {
+                let (resolved, connections) = if downloader == Downloader::MegaDB {
+                    (
+                        hosters::megadb::resolve(ctx, &uri).await?,
+                        FORK_HOSTER_CONNECTIONS,
+                    )
+                } else {
+                    (
+                        hosters::buzzheavier::resolve(ctx, &uri).await?,
+                        BUZZHEAVIER_CONNECTIONS,
+                    )
+                };
+                let filename = resolve_filename(resuming, &uri, &resolved.url);
+                let mut options = JsOptions::new(resolved.url, &path, filename);
+                options.headers = resolved.headers;
+                options.parallel_range_connections =
+                    Some(connections.min(crate::http::MAX_PARALLEL_CONNECTIONS));
+                options.parallel_range_size = Some(FORK_HOSTER_RANGE_SIZE);
+                Some(options)
+            }
         })
     }
 

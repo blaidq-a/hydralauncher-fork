@@ -2,6 +2,12 @@
 //! PixelDrain, Datanodes, Mediafire, FuckingFast, VikingFile, Rootz,
 //! FileKeeper).
 
+// Fork: the fork's hosters.
+pub mod browser;
+pub mod buzzheavier;
+pub mod megadb;
+pub mod steamrip_referer;
+
 pub mod datanodes;
 pub mod filekeeper;
 pub mod fuckingfast;
@@ -22,6 +28,13 @@ use crate::errors::{DlError, DlResult};
 
 /// The /features flag that turns on multi-part hoster downloads.
 pub const MULTIPART_HOSTER_DOWNLOADS_FEATURE: &str = "MULTIPART_HOSTER_DOWNLOADS";
+
+// Fork: a fork hoster's direct link and the headers it must be fetched with.
+#[derive(Clone, Debug, Default)]
+pub struct Resolved {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
 
 /// What the hosters need from the app.
 #[derive(Clone)]

@@ -21,6 +21,11 @@ use crate::custom_theme::{self as custom, apply, slot};
 use crate::nav::NavEvent;
 use crate::theme::{self, hex, white};
 
+// Fork: the one-click Blaidq theme pack (declared here so settings/mod.rs
+// stays upstream's).
+#[path = "bundled_themes.rs"]
+mod bundled_themes;
+
 /// `text-transform: capitalize`: each word's first letter in upper case.
 fn capitalize(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -131,6 +136,32 @@ impl SettingsPage {
         modal::confirm(dialog, cx);
     }
 
+    /// Fork: installs (or updates) the bundled Blaidq themes; the active
+    /// one is applied again when its CSS was rewritten.
+    fn install_theme_pack(&mut self, cx: &mut Context<Self>) {
+        let db = app::db();
+        match bundled_themes::install(&db) {
+            Ok(installed) => {
+                if let Some(active) = installed.active {
+                    custom::apply_theme(Some(active), cx);
+                }
+                toast::success(
+                    tr_with(
+                        "settings.theme_pack_installed",
+                        &[("count", (installed.count as i64).into())],
+                    ),
+                    cx,
+                );
+            }
+            Err(error) => {
+                log_error("Failed to install the bundled themes", error);
+                toast::error(tr("settings.theme_pack_failed"), cx);
+            }
+        }
+        self.refresh_themes();
+        cx.notify();
+    }
+
     /// `/settings?theme=…&authorId=…&authorName=…` (hydralauncher://install-theme):
     /// General, with the import modal over it. The link leaves the URL
     /// (replacing the entry) so it shows once.
@@ -204,6 +235,15 @@ impl SettingsPage {
                             page.confirm_delete_all_themes(cx)
                         })),
                 ),
+        )
+        // Fork: `.settings-appearance__actions-right`: the Blaidq theme pack
+        .child(
+            button("themes-install-pack", ButtonTheme::Outline)
+                .glyph("package-24", 16.)
+                .label(tr("settings.install_theme_pack"))
+                .on_click(cx.listener(|page: &mut SettingsPage, _, _, cx| {
+                    page.install_theme_pack(cx)
+                })),
         );
         let list = div()
             .flex()

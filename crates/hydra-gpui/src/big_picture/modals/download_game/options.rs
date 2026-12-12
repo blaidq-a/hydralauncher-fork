@@ -43,6 +43,9 @@ fn downloader_name(downloader: Downloader) -> &'static str {
         Downloader::ArchiveOrg => "Archive.org",
         Downloader::Epic => "Epic Games",
         Downloader::FileKeeper => "FileKeeper",
+        // Fork
+        Downloader::MegaDB => "MegaDB",
+        Downloader::Buzzheavier => "Buzzheavier",
     }
 }
 
