@@ -12063,3 +12063,15 @@ body::before {
   -webkit-mask-image: linear-gradient(to bottom, #000 35%, transparent 58%);
   mask-image: linear-gradient(to bottom, #000 35%, transparent 58%);
 }
+
+/* Library actions (Scan games, add game): the native app draws them with
+   the theme's surface but dark text; give them the accent and its text. */
+.library__action:where(:not(#big-picture *)) {
+  background: var(--t-primary-bg);
+  color: var(--t-on-accent);
+  border-color: transparent;
+}
+.library__action:hover:where(:not(#big-picture *)) {
+  filter: brightness(1.08);
+  background: var(--t-accent);
+}
