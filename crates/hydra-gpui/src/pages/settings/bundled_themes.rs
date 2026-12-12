@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hydra_db::Db;
+use hydra_db::{Batch, Db, keys};
 use hydra_theme::store::{self, Theme};
 
 // Fork: bundled Blaidq theme pack metadata and embedded CSS assets.
@@ -67,6 +67,7 @@ pub(super) struct Installed {
 pub(super) fn install(db: &Db) -> hydra_db::Result<Installed> {
     let existing = store::list(db);
     let mut active = None;
+    let mut batch = Batch::default();
     for (stem, css) in THEMES {
         let name = format!("{PREFIX} {stem}");
         let theme = match existing.iter().find(|t| t.name == name) {
@@ -84,11 +85,13 @@ pub(super) fn install(db: &Db) -> hydra_db::Result<Installed> {
                 theme
             }
         };
-        store::put(db, &theme)?;
+        batch.put_in(keys::THEMES, &theme.id, &theme)?;
         if theme.is_active {
             active = Some(theme);
         }
     }
+    // Commit every upsert together so a failed pack can't leave mixed versions.
+    db.write(batch)?;
     log::info!("[Themes] Installed {} bundled themes", THEMES.len());
     Ok(Installed {
         count: THEMES.len(),
@@ -102,7 +105,8 @@ mod tests {
 
     #[test]
     fn install_upserts_by_name_and_keeps_active() {
-        let dir = std::env::temp_dir().join(format!("hydra-bundled-themes-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("hydra-bundled-themes-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir).unwrap();
 
         let first = install(&db).unwrap();
@@ -110,7 +114,10 @@ mod tests {
         assert!(first.active.is_none());
         let themes = store::list(&db);
         assert_eq!(themes.len(), THEMES.len());
-        let abyss = themes.iter().find(|t| t.name == "Blaidq V2.2 Abyss").unwrap();
+        let abyss = themes
+            .iter()
+            .find(|t| t.name == "Blaidq V2.2 Abyss")
+            .unwrap();
         assert!(!abyss.is_store());
         assert!(abyss.code.len() > 1000);
         assert_eq!(abyss.author.as_deref(), Some(AUTHOR_ID));

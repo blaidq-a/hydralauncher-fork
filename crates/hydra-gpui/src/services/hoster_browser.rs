@@ -32,6 +32,8 @@ thread_local! {
     /// The navigation whose load is awaited.
     static LOADING: RefCell<HashMap<Partition, oneshot::Sender<Result<(), String>>>> = RefCell::new(HashMap::new());
     static IDLE: RefCell<HashMap<Partition, Task<()>>> = RefCell::new(HashMap::new());
+    /// Invalidates webview creation callbacks when a browser session closes.
+    static GENERATION: RefCell<HashMap<Partition, u64>> = RefCell::new(HashMap::new());
     static DATA_DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
     /// Fork: URLs the page must not open but hand back (MegaDB).
     static INTERCEPT: RefCell<HashMap<Partition, (UrlFilter, mpsc::UnboundedSender<String>)>> = RefCell::new(HashMap::new());
@@ -155,6 +157,7 @@ fn with_webview(partition: Partition, job: impl FnOnce(Option<&Host>) + 'static,
 }
 
 fn create(partition: Partition, cx: &mut App) {
+    let generation = GENERATION.with(|g| *g.borrow().get(partition).unwrap_or(&0));
     let profile = DATA_DIR.with(|d| d.borrow().join(partition.trim_start_matches("persist:")));
     let spec = Spec {
         title: "Hydra".into(),
@@ -199,11 +202,23 @@ fn create(partition: Partition, cx: &mut App) {
                 })
         }),
         cx,
-        move |result, _cx| finish_creating(partition, result),
+        move |result, cx| finish_creating(partition, generation, result, cx),
     );
 }
 
-fn finish_creating(partition: Partition, result: Result<Host, String>) {
+fn finish_creating(
+    partition: Partition,
+    generation: u64,
+    result: Result<Host, String>,
+    cx: &mut App,
+) {
+    let current = GENERATION.with(|g| *g.borrow().get(partition).unwrap_or(&0));
+    if generation != current {
+        if let Ok(host) = result {
+            host.close(cx);
+        }
+        return;
+    }
     match result {
         Ok(host) => {
             OPEN.with(|o| o.borrow_mut().insert(partition, host));
@@ -300,7 +315,15 @@ fn eval(
 
 /// Close the page: a failed one may hold a stale challenge; start fresh.
 fn close(partition: Partition, cx: &mut App) {
+    GENERATION.with(|g| {
+        let mut generations = g.borrow_mut();
+        *generations.entry(partition).or_default() += 1;
+    });
     IDLE.with(|i| i.borrow_mut().remove(partition));
+    // Dropping the queued jobs cancels their oneshot senders.
+    WAITING.with(|w| {
+        w.borrow_mut().remove(partition);
+    });
     LOADING.with(|l| l.borrow_mut().remove(partition));
     // Fork: the interception ends with the page
     INTERCEPT.with(|i| i.borrow_mut().remove(partition));
