@@ -1,4 +1,8 @@
 {
+  "fork": {
+    "upstream_notice_title": "Hydra {{version}} yayınlandı",
+    "upstream_notice_message": "Fork güncellemesi hazır olunca gelecek."
+  },
   "overlay_panel": {
     "rendering": "İşleme",
     "process": "İşlem",

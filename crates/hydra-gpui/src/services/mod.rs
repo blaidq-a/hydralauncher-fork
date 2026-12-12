@@ -80,4 +80,6 @@ pub mod torrent;
 pub mod tray;
 #[cfg(windows)]
 pub mod tray_menu;
+// Fork: Upstream release notifications.
+pub mod upstream_notice;
 pub mod webview_host;

@@ -1,4 +1,8 @@
 {
+  "fork": {
+    "upstream_notice_title": "Hydra {{version}} released",
+    "upstream_notice_message": "The fork will update when its own release is ready."
+  },
   "overlay_panel": {
     "rendering": "Rendering",
     "process": "Process",

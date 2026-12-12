@@ -415,6 +415,8 @@ fn main() {
             services::notifications::refresh_count(cx);
             // the update check (the sidebar's update card)
             services::app_update::init(cx);
+            // Fork: Check upstream Hydra releases independently of fork updates.
+            services::upstream_notice::init(cx);
             let fonts: Vec<Cow<'static, [u8]>> =
                 assets::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
