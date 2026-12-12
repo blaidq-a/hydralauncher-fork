@@ -256,6 +256,8 @@ impl Manager {
             .build()
             .expect("downloads runtime");
         let hosters = crate::hosters::Context {
+            // Fork: give Buzzheavier access to the local download sources.
+            db: Some(db.clone()),
             api: api.clone(),
             user_data: user_data.to_path_buf(),
         };

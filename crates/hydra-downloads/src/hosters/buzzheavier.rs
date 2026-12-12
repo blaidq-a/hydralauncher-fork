@@ -41,7 +41,8 @@ fn hostname(uri: &str) -> Option<String> {
 
 /// Whether this hoster handles the link.
 pub fn can_handle(uri: &str) -> bool {
-    hostname(uri).is_some_and(|h| matches_host(&h, &HOSTS) || matches_host(&h, &DIRECT_DOWNLOAD_HOSTS))
+    hostname(uri)
+        .is_some_and(|h| matches_host(&h, &HOSTS) || matches_host(&h, &DIRECT_DOWNLOAD_HOSTS))
 }
 
 /// A permanent page link that only resolves when opened from SteamRIP.
@@ -103,8 +104,10 @@ pub fn extract_download_action(html: &str, page_url: &str) -> Option<(Method, St
 fn direct_cdn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)https?://(?:ts\.bzzhr\.to|flashbang\.sh|buzzheavier\.com)/d/[a-zA-Z0-9_-]+")
-            .expect("direct cdn regex")
+        Regex::new(
+            r"(?i)https?://(?:ts\.bzzhr\.to|flashbang\.sh|buzzheavier\.com)/d/[a-zA-Z0-9_-]+",
+        )
+        .expect("direct cdn regex")
     })
 }
 
@@ -233,6 +236,7 @@ async fn fetch_direct_url(
     }
     let page = request.send().await.map_err(request_error)?;
     let status = page.status().as_u16();
+    let page_origin = page.url().origin();
     let page_url = page.url().to_string();
     let page_headers = page.headers().clone();
     let html = page.text().await.map_err(request_error)?;
@@ -281,6 +285,12 @@ async fn fetch_direct_url(
     {
         endpoint.query_pairs_mut().append_pair("t", &token);
     }
+    // Fork: cookies and the page token must stay on the page's origin.
+    if endpoint.origin() != page_origin {
+        return Err(AttemptError::Fatal(
+            "Cross-origin Buzzheavier action".into(),
+        ));
+    }
     let endpoint = endpoint.to_string();
     let method = action.map(|(m, _)| m).unwrap_or(Method::Get);
 
@@ -303,12 +313,13 @@ async fn fetch_direct_url(
     }
     let response = request.send().await.map_err(request_error)?;
     let status = response.status().as_u16();
-    if status >= 500 {
-        return Err(AttemptError::Retry(format!(
-            "Buzzheavier download action failed (HTTP {status})"
-        )));
-    }
+    // Fork: a challenge on the HTMX action is terminal even on HTTP 503.
     let headers = response.headers().clone();
+    if is_bot_challenge(status, &headers, "") {
+        return Err(AttemptError::Fatal(
+            "Buzzheavier download action is behind a bot check".into(),
+        ));
+    }
     if status < 400
         && let Some(direct) = extract_redirect(&headers, &endpoint)
     {
@@ -318,6 +329,11 @@ async fn fetch_direct_url(
     if is_bot_challenge(status, &headers, &body) {
         return Err(AttemptError::Fatal(format!(
             "Buzzheavier download action is behind a bot check (HTTP {status})"
+        )));
+    }
+    if status >= 500 {
+        return Err(AttemptError::Retry(format!(
+            "Buzzheavier download action failed (HTTP {status})"
         )));
     }
     if let Some(direct) = extract_direct_cdn_from_html(&body) {
@@ -362,9 +378,12 @@ async fn resolve_with(
 
 /// The direct (CDN) link of a Buzzheavier link, and the headers its download
 /// needs.
-pub async fn resolve(_ctx: &Context, uri: &str) -> DlResult<Resolved> {
+pub async fn resolve(ctx: &Context, uri: &str) -> DlResult<Resolved> {
     if !can_handle(uri) {
-        log::error!("[DownloadManager] Unsupported Buzzheavier URL: {}", sanitize_for_log(uri));
+        log::error!(
+            "[DownloadManager] Unsupported Buzzheavier URL: {}",
+            sanitize_for_log(uri)
+        );
         return Err(DlError::msg(key::BUZZHEAVIER_RESOLVE_FAILED));
     }
     if is_direct_download_link(uri) {
@@ -376,12 +395,20 @@ pub async fn resolve(_ctx: &Context, uri: &str) -> DlResult<Resolved> {
 
     let page_link = is_page_link(uri);
     let referer = if page_link {
-        Some(steamrip_referer::find_steamrip_referer_for_uri(uri).await)
+        // Fork: use the game page when the manager has a matching source.
+        Some(match ctx.db.as_deref() {
+            Some(db) => steamrip_referer::find_steamrip_referer_for_uri(db, uri).await,
+            None => steamrip_referer::STEAMRIP_FALLBACK_REFERER.to_string(),
+        })
     } else {
         None
     };
     // Other mirrors (fuckingfast.net) get one attempt, as in the Electron fork.
-    let delays: &[Duration] = if page_link { &RESOLVE_RETRY_DELAYS } else { &[] };
+    let delays: &[Duration] = if page_link {
+        &RESOLVE_RETRY_DELAYS
+    } else {
+        &[]
+    };
     let url = resolve_with(
         super::client(),
         no_redirect_client(),
@@ -390,7 +417,10 @@ pub async fn resolve(_ctx: &Context, uri: &str) -> DlResult<Resolved> {
         delays,
     )
     .await?;
-    log::info!("[DownloadManager] Buzzheavier resolved to {}", sanitize_for_log(&url));
+    log::info!(
+        "[DownloadManager] Buzzheavier resolved to {}",
+        sanitize_for_log(&url)
+    );
 
     // The browser follows hx-redirect from the Buzzheavier page, so the CDN
     // request carries that page as Referer.
@@ -404,10 +434,8 @@ pub async fn resolve(_ctx: &Context, uri: &str) -> DlResult<Resolved> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_http::{header_of, serve};
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
 
     #[test]
     fn recognizes_buzzheavier_and_short_link_hosts() {
@@ -468,12 +496,18 @@ mod tests {
     fn accepts_hx_redirect_cdn_urls_and_rejects_other_targets() {
         let endpoint = "https://buzzheavier.com/abc/download";
         assert_eq!(
-            extract_redirect(&headers(&[("hx-redirect", "https://ts.bzzhr.to/d/abc/game.zip")]), endpoint)
-                .as_deref(),
+            extract_redirect(
+                &headers(&[("hx-redirect", "https://ts.bzzhr.to/d/abc/game.zip")]),
+                endpoint
+            )
+            .as_deref(),
             Some("https://ts.bzzhr.to/d/abc/game.zip")
         );
         assert_eq!(
-            extract_redirect(&headers(&[("hx-redirect", "javascript:alert(1)")]), endpoint),
+            extract_redirect(
+                &headers(&[("hx-redirect", "javascript:alert(1)")]),
+                endpoint
+            ),
             None
         );
         assert_eq!(
@@ -502,7 +536,8 @@ mod tests {
             Some("short-lived-token")
         );
         assert_eq!(
-            extract_direct_cdn_from_html(r#"var u = "https://ts.bzzhr.to/d/AbC_1-2?x";"#).as_deref(),
+            extract_direct_cdn_from_html(r#"var u = "https://ts.bzzhr.to/d/AbC_1-2?x";"#)
+                .as_deref(),
             Some("https://ts.bzzhr.to/d/AbC_1-2")
         );
         assert_eq!(extract_direct_cdn_from_html("<p>nothing</p>"), None);
@@ -528,85 +563,88 @@ mod tests {
 
     #[test]
     fn spots_cloudflare_challenges() {
-        assert!(is_bot_challenge(403, &headers(&[("cf-mitigated", "challenge")]), ""));
+        assert!(is_bot_challenge(
+            403,
+            &headers(&[("cf-mitigated", "challenge")]),
+            ""
+        ));
         assert!(is_bot_challenge(
             503,
             &HeaderMap::new(),
             "<html><head><title>Just a moment...</title>"
         ));
-        assert!(!is_bot_challenge(200, &HeaderMap::new(), "<title>Just a moment"));
+        assert!(!is_bot_challenge(
+            200,
+            &HeaderMap::new(),
+            "<title>Just a moment"
+        ));
     }
 
-    struct Served {
-        path: String,
-        headers: Vec<(String, String)>,
-    }
-
-    /// A tiny HTTP/1.1 server answering each request with `respond(path)`
-    /// (status, extra headers, body); records what it saw.
-    fn serve(
-        respond: impl Fn(&str) -> (u16, Vec<(&'static str, String)>, String) + Send + 'static,
-    ) -> (String, Arc<Mutex<Vec<Served>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let mut headers = Vec::new();
-                let mut length = 0usize;
-                loop {
-                    let mut h = String::new();
-                    reader.read_line(&mut h).unwrap();
-                    let h = h.trim_end();
-                    if h.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = h.split_once(':') {
-                        let (k, v) = (k.trim().to_lowercase(), v.trim().to_string());
-                        if k == "content-length" {
-                            length = v.parse().unwrap_or(0);
-                        }
-                        headers.push((k, v));
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let (status, extra, body) = respond(&path);
-                log.lock().unwrap().push(Served { path, headers });
-                let mut out = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    body.len()
-                );
-                for (k, v) in extra {
-                    out.push_str(&format!("{k}: {v}\r\n"));
-                }
-                out.push_str("\r\n");
-                out.push_str(&body);
-                let _ = stream.write_all(out.as_bytes());
+    // Fork: mirror with only a token in an anchor, no HTMX action.
+    #[tokio::test]
+    async fn uses_the_page_token_for_the_fallback_endpoint() {
+        let (base, seen) = serve(2, |path| {
+            if path == "/abc" {
+                (
+                    200,
+                    vec![],
+                    r#"<a href="/abc/download?t=short-lived-token">Download</a>"#.into(),
+                )
+            } else {
+                (
+                    200,
+                    vec![(
+                        "hx-redirect",
+                        "https://flashbang.sh/downloads/signed-file".into(),
+                    )],
+                    String::new(),
+                )
             }
         });
-        (base, seen)
+        let url = resolve_with(
+            super::super::client(),
+            no_redirect_client(),
+            &format!("{base}/abc"),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(url, "https://flashbang.sh/downloads/signed-file");
+        assert_eq!(
+            seen.lock().unwrap()[1].path,
+            "/abc/download?t=short-lived-token"
+        );
     }
 
-    fn header_of<'a>(served: &'a Served, name: &str) -> Option<&'a str> {
-        served
-            .headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+    #[tokio::test]
+    async fn stops_at_a_challenge_on_the_download_action() {
+        let (base, seen) = serve(2, |path| {
+            if path == "/abc" {
+                (
+                    200,
+                    vec![],
+                    r#"<button hx-post="/abc/download">Download</button>"#.into(),
+                )
+            } else {
+                (503, vec![], "<title>Just a moment...</title>".into())
+            }
+        });
+        let error = fetch_direct_url(
+            super::super::client(),
+            no_redirect_client(),
+            &format!("{base}/abc"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AttemptError::Fatal(_)));
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn sends_the_referer_cookies_and_page_token_while_resolving() {
-        let (base, seen) = serve(|path| {
+        let (base, seen) = serve(2, |path| {
             if path == "/t5w7osooelhn" {
                 (
                     200,
@@ -616,7 +654,10 @@ mod tests {
             } else {
                 (
                     204,
-                    vec![("hx-redirect", "https://ts.bzzhr.to/d/abc/game.rar?v=1".into())],
+                    vec![(
+                        "hx-redirect",
+                        "https://ts.bzzhr.to/d/abc/game.rar?v=1".into(),
+                    )],
                     String::new(),
                 )
             }
@@ -648,7 +689,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_then_fails_with_the_resolve_key() {
-        let (base, seen) = serve(|_| (200, Vec::new(), "<p>no download here</p>".into()));
+        let (base, seen) = serve(6, |_| (200, Vec::new(), "<p>no download here</p>".into()));
         let error = resolve_with(
             super::super::client(),
             no_redirect_client(),
@@ -665,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn stops_at_a_bot_check_without_retrying() {
-        let (base, seen) = serve(|_| {
+        let (base, seen) = serve(1, |_| {
             (
                 403,
                 vec![("cf-mitigated", "challenge".into())],
@@ -688,10 +729,13 @@ mod tests {
     #[tokio::test]
     async fn passes_direct_cdn_links_through() {
         let ctx = Context {
+            db: None,
             api: None,
             user_data: std::env::temp_dir(),
         };
-        let resolved = resolve(&ctx, "https://flashbang.sh/downloads/signed").await.unwrap();
+        let resolved = resolve(&ctx, "https://flashbang.sh/downloads/signed")
+            .await
+            .unwrap();
         assert_eq!(resolved.url, "https://flashbang.sh/downloads/signed");
         assert!(resolved.headers.is_empty());
         assert!(

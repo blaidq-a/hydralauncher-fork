@@ -33,8 +33,6 @@ const TICK: Duration = Duration::from_millis(700);
 const CLICK_GAP: Duration = Duration::from_millis(1500);
 /// "Free Download" changes the page: a longer wait before clicking again.
 const FREE_CLICK_GAP: Duration = Duration::from_millis(4000);
-/// With no button to click for this long, the page's buttons are logged.
-const DIAG_AFTER: Duration = Duration::from_secs(10);
 const RESOLVED_URL_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -53,9 +51,11 @@ fn matches_host(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
-/// Whether `url` is a MegaDB link (megadb.net, megadb.xyz or a subdomain).
+/// Whether `url` is a MegaDB or SteamRIP link.
 pub fn is_supported_host(url: &str) -> bool {
-    host_of(url).is_some_and(|host| PAGE_HOSTS.iter().any(|d| matches_host(&host, d)))
+    host_of(url).is_some_and(|host| {
+        matches_host(&host, "steamrip.com") || PAGE_HOSTS.iter().any(|d| matches_host(&host, d))
+    })
 }
 
 /// A MegaDB page (not a file server): megadb.net / www.megadb.net / …
@@ -91,17 +91,27 @@ pub fn is_direct_download_link(url: &str) -> bool {
     if is_asset(&lower) {
         return false;
     }
+    // Fork: a token-like string alone is not a downloadable URL.
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     if lower.contains("download_token=") {
         return true;
     }
-    let Some(host) = host_of(url) else {
-        return false;
-    };
     // the page itself may end in the file's name (…/id/Game.rar)
-    if is_page_host(&host) || matches_host(&host, "steamrip.com") {
+    if is_page_host(host) || matches_host(host, "steamrip.com") {
         return false;
     }
-    if path_has_ext(&lower, &[".rar", ".zip", ".7z", ".bin", ".iso", ".exe", ".tar", ".gz"]) {
+    if path_has_ext(
+        &lower,
+        &[".rar", ".zip", ".7z", ".bin", ".iso", ".exe", ".tar", ".gz"],
+    ) {
         return true;
     }
     // fs1.megadb.net, cdn.megadb.xyz, …
@@ -120,25 +130,27 @@ pub fn page_url(uri: &str) -> Option<String> {
         clean = clean.rsplit("steamrip.com/").next().unwrap_or(clean);
     }
     let mut url = reqwest::Url::parse(clean).ok()?;
-    if url.host_str().is_some_and(|h| h.contains("steamrip.com")) {
+    // Fork: only navigate to supported HTTP(S) pages.
+    let host = url.host_str()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if matches_host(host, "steamrip.com") {
         return Some(url.to_string());
+    }
+    if !PAGE_HOSTS.iter().any(|domain| matches_host(host, domain)) {
+        return None;
     }
     url.set_scheme("https").ok()?;
     url.set_host(Some("megadb.net")).ok()?;
     Some(url.to_string())
 }
 
-/// A link for the logs: signed query strings are dropped.
-pub fn redact(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(parsed) => format!(
-            "{}://{}{}",
-            parsed.scheme(),
-            parsed.host_str().unwrap_or_default(),
-            parsed.path()
-        ),
-        Err(_) => "<invalid url>".into(),
-    }
+// Fork: both the path and the query can contain a signature.
+fn redact(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| "<invalid url>".into())
 }
 
 fn strip_hash(url: &str) -> &str {
@@ -159,11 +171,36 @@ fn cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// One resolve per link at a time: a second caller waits and reuses it.
-fn in_flight() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
+// Fork: callers waiting for the same link share even a failed resolve.
+// OnceCell lets a waiter take over if the original task is cancelled.
+type Pending = Arc<tokio::sync::OnceCell<DlResult<String>>>;
+
+fn in_flight() -> &'static Mutex<HashMap<String, Pending>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct Flight<'a>(&'a str);
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut map = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(self.0)
+            .is_some_and(|result| Arc::strong_count(result) == 1)
+        {
+            map.remove(self.0);
+        }
+    }
+}
+
+// Fork: always close before releasing the single-page queue, even on cancellation.
+struct Page(Arc<dyn Browser>);
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// One hidden page serves every link, so resolves run one at a time.
@@ -173,9 +210,16 @@ fn page_queue() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn cached(uri: &str) -> Option<String> {
+    cached_at(uri, Instant::now())
+}
+
+// Fork: pass the clock explicitly so expiry tests work right after boot.
+fn cached_at(uri: &str, now: Instant) -> Option<String> {
     let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
     match cache.get(uri) {
-        Some((url, at)) if at.elapsed() < RESOLVED_URL_TTL => Some(url.clone()),
+        Some((url, at)) if now.saturating_duration_since(*at) < RESOLVED_URL_TTL => {
+            Some(url.clone())
+        }
         Some(_) => {
             cache.remove(uri);
             None
@@ -223,24 +267,20 @@ pub async fn resolve(_ctx: &Context, uri: &str) -> DlResult<Resolved> {
         return Ok(resolved(raw));
     }
 
-    let turn = in_flight()
+    // Fork: drop our result handle before checking for the last waiter,
+    // including on cancellation. A later call must probe the cache again.
+    let _flight = Flight(&raw);
+    let result = in_flight()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(raw.clone())
         .or_default()
         .clone();
-    let result = {
-        let _guard = turn.lock().await;
-        resolve_once(&raw).await
-    };
-    {
-        let mut map = in_flight().lock().unwrap_or_else(|e| e.into_inner());
-        // the map's handle and ours: nobody else waits
-        if Arc::strong_count(&turn) <= 2 {
-            map.remove(&raw);
-        }
-    }
-    result.map(resolved)
+    result
+        .get_or_init(|| resolve_once(&raw))
+        .await
+        .clone()
+        .map(resolved)
 }
 
 async fn resolve_once(raw: &str) -> DlResult<String> {
@@ -262,10 +302,8 @@ async fn resolve_once(raw: &str) -> DlResult<String> {
     })?;
     let url = {
         let _turn = page_queue().lock().await;
-        let result = resolve_with_browser(page_browser.as_ref(), &page).await;
-        // a fresh page every time: a failed one may hold a wait page
-        page_browser.close();
-        result?
+        let page_browser = Page(page_browser);
+        resolve_with_browser(page_browser.0.as_ref(), &page).await?
     };
     cache()
         .lock()
@@ -288,22 +326,31 @@ struct Probe {
 #[derive(Deserialize)]
 struct Target {
     kind: String,
-    text: String,
-    #[serde(default)]
-    covered: bool,
 }
 
-/// Reads the page: a bot check, file links in it, and the button to click
-/// next (kept in `window.__hydraMegaDbTarget` for [`CLICK_SCRIPT`]).
-const PROBE_SCRIPT: &str = r#"(() => {
-  try {
+// Fork: the page can change between the probe and the click. Check again
+// before acting, and never send clicks to a challenge or an unrelated site.
+fn guarded_script(script: &str) -> String {
+    format!(
+        r#"(() => {{
     if (!document.body || document.readyState === "loading") return null;
-
     const title = String(document.title || "").toLowerCase();
     if (title.includes("just a moment") || title.includes("attention required") ||
-        document.querySelector('#challenge-form, #challenge-stage, iframe[src*="challenges.cloudflare.com"], .cf-turnstile, .g-recaptcha:not([data-size="invisible"]), .h-captcha, iframe[src*="hcaptcha.com"]'))
-      return { challenge: true, links: [], target: null };
+        title.includes("verify you are human") || title.includes("security verification") ||
+        location.pathname.startsWith("/cdn-cgi/challenge-platform/") ||
+        document.querySelector('#challenge-form, #challenge-stage, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"], .cf-turnstile, .g-recaptcha, .h-captcha, iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"]'))
+      return {{ challenge: true }};
+    if (!/(^|\.)(megadb\.(net|xyz)|steamrip\.com)$/i.test(location.hostname)) return null;
+    return {script};
+}})()"#
+    )
+}
 
+/// Reads file links in the page and finds the button to click
+/// next (kept in `window.__hydraMegaDbTarget` for [`CLICK_SCRIPT`]).
+// Fork: JavaScript contains quoted "#" fragments.
+const PROBE_SCRIPT: &str = r##"(() => {
+  try {
     const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
     const textOf = (el) => norm(el.innerText || el.value || el.textContent);
     const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
@@ -336,12 +383,8 @@ const PROBE_SCRIPT: &str = r#"(() => {
       const r0 = el.getBoundingClientRect();
       if (r0.top < 0 || r0.left < 0 || r0.bottom > innerHeight || r0.right > innerWidth)
         el.scrollIntoView({ block: "center", inline: "center" });
-      const r = el.getBoundingClientRect();
-      const x = Math.min(Math.max(r.left + r.width / 2, 1), innerWidth - 1);
-      const y = Math.min(Math.max(r.top + r.height / 2, 1), innerHeight - 1);
-      const top = document.elementFromPoint(x, y);
       window.__hydraMegaDbTarget = el;
-      return { kind: kind, text: textOf(el).slice(0, 40), covered: !!top && !el.contains(top) };
+      return { kind };
     };
 
     const links = [];
@@ -383,7 +426,7 @@ const PROBE_SCRIPT: &str = r#"(() => {
   } catch (e) {
     return null;
   }
-})()"#;
+})()"##;
 
 /// Clicks the button [`PROBE_SCRIPT`] chose. `click()` reaches the button
 /// itself even under an ad layer, and submits its form.
@@ -401,26 +444,6 @@ const CLICK_SCRIPT: &str = r#"(() => {
   } catch (e) {}
   el.click();
   return true;
-})()"#;
-
-/// The page's buttons, logged when none matched.
-const DIAG_SCRIPT: &str = r#"(() => {
-  const out = [];
-  const sel = 'a, button, input[type="submit"], input[type="button"], [role="button"], .btn';
-  for (const el of document.querySelectorAll(sel)) {
-    const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4) continue;
-    const t = String(el.innerText || el.value || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40);
-    if (!t) continue;
-    const cs = getComputedStyle(el);
-    const flags =
-      (el.disabled || el.classList.contains("disabled") || el.getAttribute("aria-disabled") === "true" ? "[disabled]" : "") +
-      (cs.pointerEvents === "none" ? "[pointer-events:none]" : "") +
-      (cs.visibility === "hidden" || cs.opacity === "0" ? "[hidden]" : "");
-    out.push(el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + flags + ' "' + t + '"');
-    if (out.length >= 15) break;
-  }
-  return out;
 })()"#;
 
 /// Runs `script`; `None` on a script error or at the deadline.
@@ -472,13 +495,15 @@ async fn resolve_with_browser(page: &dyn Browser, page_url: &str) -> DlResult<St
             failed()
         })?;
     log::info!("[MegaDB] Opening {}", redact(page_url));
-    let mut loading =
-        Some(page.load_with_headers(page_url.to_string(), vec![("Referer".into(), REFERER.into())]));
+    let mut loading = Some(page.load_with_headers(
+        page_url.to_string(),
+        vec![("Referer".into(), REFERER.into())],
+    ));
 
     let mut clicks = 0u32;
     let mut last_click: Option<(String, Instant)> = None;
-    let mut last_target_at = Instant::now();
-    let mut last_diag_at: Option<Instant> = None;
+    let probe_script = guarded_script(PROBE_SCRIPT);
+    let click_script = guarded_script(CLICK_SCRIPT);
 
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -505,8 +530,8 @@ async fn resolve_with_browser(page: &dyn Browser, page_url: &str) -> DlResult<St
         if let Some(rx) = loading.as_mut() {
             match rx.try_recv() {
                 Ok(Ok(())) => loading = None,
-                Ok(Err(error)) => {
-                    log::warn!("[MegaDB] The page did not open: {error}");
+                Ok(Err(_)) => {
+                    log::warn!("[MegaDB] The page did not open.");
                     return Err(failed());
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
@@ -514,7 +539,7 @@ async fn resolve_with_browser(page: &dyn Browser, page_url: &str) -> DlResult<St
             }
         }
 
-        let Some(json) = eval(page, PROBE_SCRIPT, deadline).await else {
+        let Some(json) = eval(page, &probe_script, deadline).await else {
             continue;
         };
         let Ok(Some(probe)) = serde_json::from_str::<Option<Probe>>(&json) else {
@@ -524,30 +549,20 @@ async fn resolve_with_browser(page: &dyn Browser, page_url: &str) -> DlResult<St
             log::warn!("[MegaDB] The page shows a bot check; not automated.");
             return Err(failed());
         }
-        let found = probe
+        let mut links = probe
             .links
             .iter()
-            .filter(|l| strip_hash(l) != strip_hash(page_url))
-            .filter_map(|l| classify(l))
-            // a torrent wins, as in the original: the file itself isn't there
-            .max_by_key(|f| matches!(f, Found::Torrent));
-        if let Some(found) = found {
+            .filter(|l| strip_hash(l) != strip_hash(page_url));
+        if links.clone().any(|url| is_torrent_link(url)) {
+            return finish(Found::Torrent);
+        }
+        if let Some(found) = links.find_map(|url| classify(url)) {
             return finish(found);
         }
 
         let Some(target) = probe.target else {
-            let now = Instant::now();
-            if now - last_target_at > DIAG_AFTER
-                && last_diag_at.is_none_or(|at| now - at > DIAG_AFTER)
-            {
-                last_diag_at = Some(now);
-                let buttons = eval(page, DIAG_SCRIPT, deadline).await.unwrap_or_default();
-                log::info!("[MegaDB] No button to click. The page's buttons: {buttons}");
-            }
             continue;
         };
-        last_target_at = Instant::now();
-
         let gap = if target.kind == "free" {
             FREE_CLICK_GAP
         } else {
@@ -560,18 +575,15 @@ async fn resolve_with_browser(page: &dyn Browser, page_url: &str) -> DlResult<St
             continue;
         }
         clicks += 1;
-        log::info!(
-            "[MegaDB] Click #{clicks} -> {} \"{}\"{}",
-            target.kind,
-            target.text,
-            if target.covered {
-                " (covered, likely an ad layer)"
-            } else {
-                ""
-            }
-        );
+        // Fork: log no page-provided text, URLs or errors.
+        log::info!("[MegaDB] Click #{clicks}");
         last_click = Some((target.kind, Instant::now()));
-        let _ = eval(page, CLICK_SCRIPT, deadline).await;
+        if let Some(json) = eval(page, &click_script, deadline).await
+            && serde_json::from_str::<Probe>(&json).is_ok_and(|probe| probe.challenge)
+        {
+            log::warn!("[MegaDB] Bot check before click; stopping.");
+            return Err(failed());
+        }
     }
 }
 
@@ -598,6 +610,9 @@ mod tests {
             Some("https://megadb.net/abc")
         );
         assert!(page_url("not a url").is_none());
+        assert!(page_url("https://notsteamrip.com/abc").is_none());
+        assert!(page_url("ftp://megadb.net/abc").is_none());
+        assert!(!is_direct_download_link("javascript:download_token=abc"));
     }
 
     #[test]
@@ -626,7 +641,7 @@ mod tests {
     fn redacts_signed_queries() {
         assert_eq!(
             redact("https://cdn.megadb.net/files/game.zip?sig=secret#x"),
-            "https://cdn.megadb.net/files/game.zip"
+            "https://cdn.megadb.net"
         );
     }
 
@@ -639,18 +654,196 @@ mod tests {
         let probe = probe.unwrap();
         assert!(!probe.challenge);
         assert_eq!(probe.target.unwrap().kind, "free");
-        assert!(serde_json::from_str::<Option<Probe>>("null").unwrap().is_none());
+        assert!(
+            serde_json::from_str::<Option<Probe>>("null")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn cache_expires_and_invalidates() {
         let uri = "https://megadb.net/test-cache-entry";
-        cache()
-            .lock()
-            .unwrap()
-            .insert(uri.into(), ("https://cdn.megadb.net/f.zip".into(), Instant::now()));
+        cache().lock().unwrap().insert(
+            uri.into(),
+            ("https://cdn.megadb.net/f.zip".into(), Instant::now()),
+        );
         assert!(cached(uri).is_some());
         invalidate_cached_url(uri);
         assert!(cached(uri).is_none());
+        let now = Instant::now();
+        cache()
+            .lock()
+            .unwrap()
+            .insert(uri.into(), ("expired".into(), now));
+        assert!(cached_at(uri, now + RESOLVED_URL_TTL).is_none());
+    }
+
+    // Fork: execute both scripts with a challenge present. The target and
+    // any links must be ignored, even if the challenge appeared after probing.
+    #[test]
+    fn scripts_stop_on_a_challenge_before_acting() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|js| {
+            js.eval::<(), _>(
+                r#"
+                const document = {body: {}, readyState: 'complete', title: 'Just a moment...'};
+                const location = {hostname: 'megadb.net', pathname: '/file'};
+                const window = {__hydraMegaDbTarget: {isConnected: true}};
+            "#,
+            )
+            .unwrap();
+            for script in [PROBE_SCRIPT, CLICK_SCRIPT] {
+                let check = format!("({}).challenge", guarded_script(script));
+                assert!(js.eval::<bool, _>(check).unwrap());
+            }
+        });
+    }
+
+    // Fork: check the actual JS link extraction with an ordinary page.
+    #[test]
+    fn script_finds_file_links_and_skips_the_current_page() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|js| {
+            js.eval::<(), _>(r#"
+                const location = {hostname:'megadb.net', pathname:'/page', href:'https://megadb.net/page'};
+                const window = {};
+                const document = {
+                    body:{}, readyState:'complete', title:'Download', querySelector: () => null,
+                    querySelectorAll: selector => selector === 'a[href]' ? [
+                        {href:location.href + '#here'}, {href:'https://fs1.megadb.net/game.zip#file'}
+                    ] : []
+                };
+            "#).unwrap();
+            let json = js.eval::<String, _>(format!("JSON.stringify({})", guarded_script(PROBE_SCRIPT))).unwrap();
+            assert_eq!(serde_json::from_str::<Probe>(&json).unwrap().links, ["https://fs1.megadb.net/game.zip"]);
+        });
+    }
+
+    fn context() -> Context {
+        Context {
+            api: None,
+            db: None,
+            user_data: std::env::temp_dir(),
+        }
+    }
+
+    #[tokio::test]
+    async fn validates_cached_links_with_one_shared_range_probe() {
+        use super::super::test_http::{header_of, serve};
+        let (base, seen) = serve(3, |path| match path {
+            "/file" => (
+                206,
+                vec![("Content-Type", "application/octet-stream".into())],
+                "x".into(),
+            ),
+            "/html" => (
+                200,
+                vec![("Content-Type", "Text/HTML; charset=utf-8".into())],
+                String::new(),
+            ),
+            _ => (403, vec![], String::new()),
+        });
+        let uri = "https://megadb.net/range-test";
+        let url = format!("{base}/file");
+        cache()
+            .lock()
+            .unwrap()
+            .insert(uri.into(), (url.clone(), Instant::now()));
+        let ctx = context();
+        let (first, second) = tokio::join!(resolve(&ctx, uri), resolve(&ctx, uri));
+        invalidate_cached_url(uri);
+        assert_eq!(first.unwrap().url, url);
+        assert_eq!(second.unwrap().url, url);
+        assert!(!still_valid(&format!("{base}/html")).await);
+        assert!(!still_valid(&format!("{base}/denied")).await);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(header_of(&seen[0], "range"), Some("bytes=0-0"));
+        assert_eq!(header_of(&seen[0], "referer"), Some(REFERER));
+        assert!(!in_flight().lock().unwrap().contains_key(uri));
+    }
+
+    // Fork: emulate WebView2 challenge and download callbacks without a UI.
+    #[derive(Default)]
+    struct TestPage {
+        sender: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+        closed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Browser for TestPage {
+        fn load(&self, _: String) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+            panic!("expected a Referer")
+        }
+        fn load_with_headers(
+            &self,
+            url: String,
+            headers: Vec<(String, String)>,
+        ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+            assert_eq!(headers, [("Referer".into(), REFERER.into())]);
+            if url.ends_with("/capture") {
+                self.sender
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .send("https://fs1.megadb.net/d/test".into())
+                    .unwrap();
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Ok(())).unwrap();
+            rx
+        }
+        fn intercept(
+            &self,
+            filter: browser::UrlFilter,
+        ) -> Option<tokio::sync::mpsc::UnboundedReceiver<String>> {
+            assert!(!filter("https://megadb.net/page"));
+            assert!(filter("https://fs1.megadb.net/d/test"));
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            *self.sender.lock().unwrap() = Some(tx);
+            Some(rx)
+        }
+        fn eval(&self, script: String) -> tokio::sync::oneshot::Receiver<Result<String, String>> {
+            assert_eq!(script, guarded_script(PROBE_SCRIPT));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Ok(r#"{"challenge":true,"target":{"kind":"free"}}"#.into()))
+                .unwrap();
+            rx
+        }
+        fn close(&self) {
+            self.sender.lock().unwrap().take();
+            self.closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn close_when_idle(&self, _: Duration) {
+            panic!("MegaDB pages should close immediately")
+        }
+    }
+
+    #[tokio::test]
+    async fn shares_failure_and_closes_each_page_after_resolution() {
+        use std::sync::atomic::Ordering;
+        let page = Arc::new(TestPage::default());
+        browser::set_browser(PARTITION, page.clone());
+        let ctx = context();
+        let uri = "https://megadb.net/challenge";
+        let (first, second) = tokio::join!(resolve(&ctx, uri), resolve(&ctx, uri));
+        for result in [first, second] {
+            assert!(result.unwrap_err().is(key::MEGADB_RESOLVE_FAILED));
+        }
+        assert_eq!(page.closed.load(Ordering::SeqCst), 1);
+        assert!(cached(uri).is_none());
+        assert!(!in_flight().lock().unwrap().contains_key(uri));
+
+        let uri = "https://megadb.net/capture";
+        let result = resolve(&ctx, uri).await.unwrap();
+        assert_eq!(result.url, "https://fs1.megadb.net/d/test");
+        assert_eq!(result.headers, [("Referer".into(), REFERER.into())]);
+        assert_eq!(cached(uri), Some(result.url));
+        invalidate_cached_url(uri);
+        assert_eq!(page.closed.load(Ordering::SeqCst), 2);
     }
 }

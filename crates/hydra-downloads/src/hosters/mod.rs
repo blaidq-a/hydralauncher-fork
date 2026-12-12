@@ -39,6 +39,8 @@ pub struct Resolved {
 /// What the hosters need from the app.
 #[derive(Clone)]
 pub struct Context {
+    // Fork: read this manager's download sources for the SteamRIP referer.
+    pub db: Option<Arc<hydra_db::Db>>,
     pub api: Option<Arc<HydraApi>>,
     /// The app's data folder (gofile-guest-token.json lives there).
     pub user_data: PathBuf,
@@ -142,5 +144,83 @@ pub async fn assert_multipart_enabled(ctx: &Context) -> DlResult<()> {
         Ok(())
     } else {
         Err(DlError::msg("Multi-part hoster downloads are turned off."))
+    }
+}
+
+// Fork: loopback fixtures for hoster requests, without external downloads.
+#[cfg(test)]
+mod test_http {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    pub(super) struct Served {
+        pub(super) path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    /// A tiny HTTP/1.1 server answering each request with `respond(path)`
+    /// (status, extra headers, body); records what it saw.
+    pub(super) fn serve(
+        requests: usize,
+        respond: impl Fn(&str) -> (u16, Vec<(&'static str, String)>, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Served>>>) {
+        // Fork: unit tests do not run the application's init_tls().
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(requests) {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut headers = Vec::new();
+                let mut length = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let h = h.trim_end();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        let (k, v) = (k.trim().to_lowercase(), v.trim().to_string());
+                        if k == "content-length" {
+                            length = v.parse().unwrap_or(0);
+                        }
+                        headers.push((k, v));
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, extra, body) = respond(&path);
+                log.lock().unwrap().push(Served { path, headers });
+                let mut out = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in extra {
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                out.push_str("\r\n");
+                out.push_str(&body);
+                let _ = stream.write_all(out.as_bytes());
+            }
+        });
+        (base, seen)
+    }
+
+    pub(super) fn header_of<'a>(served: &'a Served, name: &str) -> Option<&'a str> {
+        served
+            .headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
     }
 }

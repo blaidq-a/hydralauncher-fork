@@ -114,17 +114,18 @@ pub fn init(user_data: &Path) {
     );
 }
 
-/// Fork: hands `url` back if the page's filter wants it; `None` when the
-/// page intercepts nothing.
-fn capture(partition: Partition, url: &str) -> Option<bool> {
+// Fork: only MegaDB installs these handlers. Capture a wanted link.
+fn capture(partition: Partition, url: &str) -> bool {
     INTERCEPT.with(|i| {
-        i.borrow().get(partition).map(|(filter, tx)| {
-            let hit = filter(url);
-            if hit {
-                let _ = tx.send(url.to_string());
-            }
-            hit
-        })
+        let intercept = i.borrow();
+        let Some((filter, tx)) = intercept.get(partition) else {
+            return false;
+        };
+        if !filter(url) {
+            return false;
+        }
+        let _ = tx.send(url.to_string());
+        true
     })
 }
 
@@ -167,28 +168,25 @@ fn create(partition: Partition, cx: &mut App) {
     webview_host::create(
         spec,
         Box::new(move |builder| {
-            // Fork: MegaDB's page downloads nothing: a wanted file's link is
-            // handed back, anything else is cancelled. (A handler that
-            // allows would hide WebView2's download UI, so FuckingFast's
-            // page keeps none.)
+            // Fork: only MegaDB intercepts navigations and downloads.
+            // FuckingFast keeps the original deny-new-windows handler.
             let builder = if partition == hydra_downloads::hosters::megadb::PARTITION {
-                builder.with_download_started_handler(move |url, _| {
-                    capture(partition, &url);
-                    false
-                })
-            } else {
                 builder
+                    .with_download_started_handler(move |url, _| {
+                        capture(partition, &url);
+                        false
+                    })
+                    .with_new_window_req_handler(move |url, _| {
+                        capture(partition, &url);
+                        wry::NewWindowResponse::Deny
+                    })
+                    .with_navigation_handler(move |url| !capture(partition, &url))
+            } else {
+                builder.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             };
             builder
                 .with_url("about:blank")
                 .with_devtools(false)
-                // new windows are denied (Fork: a wanted link is handed back)
-                .with_new_window_req_handler(move |url, _| {
-                    capture(partition, &url);
-                    wry::NewWindowResponse::Deny
-                })
-                // Fork: a wanted link is cancelled and handed back
-                .with_navigation_handler(move |url| capture(partition, &url) != Some(true))
                 .with_on_page_load_handler(move |event, url| {
                     // the starting about:blank isn't the page a load waits for
                     if matches!(event, wry::PageLoadEvent::Finished) && url != "about:blank" {

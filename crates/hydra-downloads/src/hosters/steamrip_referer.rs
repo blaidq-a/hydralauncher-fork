@@ -9,7 +9,7 @@
 //! `steamrip-referer.ts` / `steamrip-referer-core.ts`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hydra_db::{Db, keys};
@@ -28,17 +28,6 @@ pub type PageIndex = HashMap<String, String>;
 
 // --- the app's database -----------------------------------------------------
 
-fn db_slot() -> &'static RwLock<Option<Arc<Db>>> {
-    static SLOT: OnceLock<RwLock<Option<Arc<Db>>>> = OnceLock::new();
-    SLOT.get_or_init(|| RwLock::new(None))
-}
-
-/// Fork: the download manager installs the app's database here at startup, so
-/// the lookup can read the user's download sources.
-pub fn set_db(db: Arc<Db>) {
-    *db_slot().write().unwrap_or_else(|e| e.into_inner()) = Some(db);
-}
-
 /// A download source as stored in the database (`url`, `name`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceRef {
@@ -46,20 +35,16 @@ pub struct SourceRef {
     pub name: Option<String>,
 }
 
-fn local_sources() -> Vec<SourceRef> {
-    let db = db_slot()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let Some(db) = db else {
-        log::warn!("[SteamRIP] No database installed; cannot read download sources");
-        return Vec::new();
-    };
+// Fork: use the current download manager's sources, without a global DB handle.
+fn local_sources(db: &Db) -> Vec<SourceRef> {
     match db.values::<Value>(keys::DOWNLOAD_SOURCES) {
         Ok(values) => values
             .iter()
             .map(|source| SourceRef {
-                url: source.get("url").and_then(Value::as_str).map(str::to_string),
+                url: source
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 name: source
                     .get("name")
                     .and_then(Value::as_str)
@@ -201,7 +186,7 @@ pub async fn find_in_sources(uri: &str, sources: Vec<SourceRef>) -> String {
                 }
             }
             Err(error) => {
-                log::warn!("[SteamRIP] Could not read download source {url}: {error}");
+                log::warn!("[SteamRIP] Could not read download source: {error}");
             }
         }
     }
@@ -209,8 +194,8 @@ pub async fn find_in_sources(uri: &str, sources: Vec<SourceRef>) -> String {
 }
 
 /// The SteamRIP game page that links `uri` in the user's download sources.
-pub async fn find_steamrip_referer_for_uri(uri: &str) -> String {
-    find_in_sources(uri, local_sources()).await
+pub async fn find_steamrip_referer_for_uri(db: &Db, uri: &str) -> String {
+    find_in_sources(uri, local_sources(db)).await
 }
 
 #[cfg(test)]
@@ -257,6 +242,7 @@ mod tests {
                     "descriptionHtml": "<a href='https://steamrip.com/god-of-war-free-download/'>page</a>"
                 },
                 { "uris": ["https://bzzhr.to/nopage"], "descriptionHtml": "<p>none</p>" },
+                { "uris": ["https://bzzhr.to/absent"] },
                 { "uris": "not an array" },
                 null
             ]
@@ -270,6 +256,7 @@ mod tests {
             Some("https://steamrip.com/god-of-war-free-download/")
         );
         assert!(!index.contains_key("bzzhr.to/nopage"));
+        assert!(!index.contains_key("bzzhr.to/absent"));
         assert!(build_steamrip_page_index(&json!({})).is_empty());
     }
 
@@ -286,6 +273,29 @@ mod tests {
         ]);
         let names: Vec<_> = ordered.iter().map(|s| s.name.clone().unwrap()).collect();
         assert_eq!(names, ["Rips", "SteamRIP", "FitGirl"]);
+    }
+
+    // Fork: resolve two links through the same cached source index.
+    #[tokio::test]
+    async fn looks_up_game_pages_in_download_sources() {
+        let (url, seen) = super::super::test_http::serve(1, |_| {
+            let body = json!({"downloads": [{
+                "uris": ["https://www.bzzhr.to/abc/", "https://bzzhr.co/xyz"],
+                "descriptionHtml": "<a href='https://steamrip.com/game/'>page</a>"
+            }]});
+            (200, vec![], body.to_string())
+        });
+        let source = SourceRef {
+            name: Some("SteamRIP".into()),
+            url: Some(url),
+        };
+        for uri in ["https://bzzhr.to/abc", "https://bzzhr.co/xyz"] {
+            assert_eq!(
+                find_in_sources(uri, vec![source.clone()]).await,
+                "https://steamrip.com/game/"
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
