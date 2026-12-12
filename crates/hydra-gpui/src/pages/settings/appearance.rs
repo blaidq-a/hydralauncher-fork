@@ -136,30 +136,44 @@ impl SettingsPage {
         modal::confirm(dialog, cx);
     }
 
-    /// Fork: installs (or updates) the bundled Blaidq themes; the active
-    /// one is applied again when its CSS was rewritten.
+    // Fork: installs (or updates) the bundled Blaidq themes on a worker
+    // thread; the active one is applied again when its CSS was rewritten.
     fn install_theme_pack(&mut self, cx: &mut Context<Self>) {
-        let db = app::db();
-        match bundled_themes::install(&db) {
-            Ok(installed) => {
-                if let Some(active) = installed.active {
-                    custom::apply_theme(Some(active), cx);
-                }
-                toast::success(
-                    tr_with(
-                        "settings.theme_pack_installed",
-                        &[("count", (installed.count as i64).into())],
-                    ),
-                    cx,
-                );
-            }
-            Err(error) => {
-                log_error("Failed to install the bundled themes", error);
-                toast::error(tr("settings.theme_pack_failed"), cx);
-            }
+        if !bundled_themes::begin_install() {
+            return;
         }
-        self.refresh_themes();
         cx.notify();
+        let db = app::db();
+        let page = cx.entity().downgrade();
+        crate::ui_thread::spawn(
+            "install-theme-pack",
+            move || bundled_themes::install(&db),
+            move |result, cx| {
+                bundled_themes::finish_install();
+                match result {
+                    Ok(installed) => {
+                        if let Some(active) = installed.active {
+                            custom::apply_theme(Some(active), cx);
+                        }
+                        toast::success(
+                            tr_with(
+                                "settings.theme_pack_installed",
+                                &[("count", (installed.count as i64).into())],
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        log_error("Failed to install the bundled themes", error);
+                        toast::error(tr("settings.theme_pack_failed"), cx);
+                    }
+                }
+                let _ = page.update(cx, |page, cx| {
+                    page.refresh_themes();
+                    cx.notify();
+                });
+            },
+        );
     }
 
     /// `/settings?theme=…&authorId=…&authorName=…` (hydralauncher://install-theme):
@@ -239,6 +253,7 @@ impl SettingsPage {
         // Fork: `.settings-appearance__actions-right`: the Blaidq theme pack
         .child(
             button("themes-install-pack", ButtonTheme::Outline)
+                .disabled(bundled_themes::is_installing())
                 .glyph("package-24", 16.)
                 .label(tr("settings.install_theme_pack"))
                 .on_click(cx.listener(|page: &mut SettingsPage, _, _, cx| {

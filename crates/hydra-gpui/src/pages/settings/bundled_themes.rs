@@ -3,12 +3,31 @@
 //! are matched by name, so running it again updates them instead of adding
 //! duplicates; the active theme stays active (and is re-applied).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use hydra_db::Db;
 use hydra_theme::store::{self, Theme};
 
+// Fork: bundled Blaidq theme pack metadata and embedded CSS assets.
 pub(super) const AUTHOR_ID: &str = "njOw0lVj";
 pub(super) const AUTHOR_NAME: &str = "blaidq";
 pub(super) const PREFIX: &str = "Blaidq V2.2";
+
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_installing() -> bool {
+    INSTALLING.load(Ordering::Acquire)
+}
+
+pub(super) fn begin_install() -> bool {
+    INSTALLING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+pub(super) fn finish_install() {
+    INSTALLING.store(false, Ordering::Release);
+}
 
 macro_rules! themes {
     ($($name:literal),* $(,)?) => {
@@ -95,14 +114,57 @@ mod tests {
         assert!(!abyss.is_store());
         assert!(abyss.code.len() > 1000);
         assert_eq!(abyss.author.as_deref(), Some(AUTHOR_ID));
+        assert_eq!(abyss.author_name.as_deref(), Some(AUTHOR_NAME));
+        let original_created_at = abyss.created_at.clone();
+
+        // Simulate an older version of the theme and an unrelated user theme.
+        let mut stale = abyss.clone();
+        stale.code = "body { color: red; }".into();
+        stale.author = Some("old".into());
+        store::put(&db, &stale).unwrap();
+
+        let other = store::new_custom_theme("My Own Theme", None, None);
+        store::put(&db, &other).unwrap();
 
         store::activate(&db, &abyss.id).unwrap();
         let second = install(&db).unwrap();
-        assert_eq!(store::list(&db).len(), THEMES.len());
+        assert_eq!(store::list(&db).len(), THEMES.len() + 1);
         assert_eq!(second.active.map(|t| t.id), Some(abyss.id.clone()));
+        let refreshed = store::get(&db, &abyss.id).unwrap();
+        assert_eq!(refreshed.created_at, original_created_at);
+        assert_eq!(refreshed.author.as_deref(), Some(AUTHOR_ID));
+        assert_eq!(refreshed.author_name.as_deref(), Some(AUTHOR_NAME));
+        assert!(refreshed.code.len() > 1000);
         assert_eq!(store::active(&db).map(|t| t.id), Some(abyss.id.clone()));
+        assert!(store::get(&db, &other.id).is_some());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_list_matches_resources_dir_and_parses() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/themes");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                (path.extension().and_then(|s| s.to_str()) == Some("css"))
+                    .then(|| path.file_stem()?.to_str().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        on_disk.sort();
+        let embedded: Vec<String> = THEMES.iter().map(|(name, _)| (*name).to_string()).collect();
+        assert_eq!(embedded, on_disk);
+        for (name, css) in THEMES {
+            assert!(!css.trim().is_empty(), "{name}.css is empty");
+            let sheet = hydra_theme::css::parse(css);
+            assert!(
+                !sheet.rules.is_empty(),
+                "{name}.css produced no parsed CSS rules"
+            );
+        }
     }
 }
