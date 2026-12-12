@@ -12062,3 +12062,12 @@ body::after {
   filter: brightness(1.08);
   background: var(--t-accent);
 }
+
+/* The native renderer ignores radial-gradient sizes and blur, so sized
+   particle tiles turn into a grid of blotches and blurred clouds wash the
+   page out: drop those layers here. */
+body::before,
+body::after,
+.container::before {
+  background: none;
+}
