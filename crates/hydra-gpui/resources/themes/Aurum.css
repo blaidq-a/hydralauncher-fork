@@ -12011,3 +12011,9 @@ textarea:focus-visible,
   filter: brightness(1.08);
   background: var(--t-accent);
 }
+
+/* Catalogue filter panels: the native header and body keep 12px corners
+   and are not clipped to the card, so a rounder card shows their corners. */
+.filter-section:where(:not(#big-picture *)) {
+  border-radius: 12px;
+}

@@ -12071,3 +12071,9 @@ body::after,
 .container::before {
   background: none;
 }
+
+/* Catalogue filter panels: the native header and body keep 12px corners
+   and are not clipped to the card, so a rounder card shows their corners. */
+.filter-section:where(:not(#big-picture *)) {
+  border-radius: 12px;
+}
