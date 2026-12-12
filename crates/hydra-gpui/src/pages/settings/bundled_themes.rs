@@ -99,9 +99,73 @@ pub(super) fn install(db: &Db) -> hydra_db::Result<Installed> {
     })
 }
 
+/// Startup: rewrites the code of bundled themes already installed (same
+/// name, bundled author) whose CSS differs from this build's, so theme
+/// fixes reach users with an update. Other fields, such as `isActive`, are
+/// kept, and nothing is added. Returns how many themes were rewritten.
+pub(crate) fn refresh_installed(db: &Db) -> hydra_db::Result<usize> {
+    let mut batch = Batch::default();
+    let mut count = 0;
+    for mut theme in store::list(db) {
+        if theme.author.as_deref() != Some(AUTHOR_ID) {
+            continue;
+        }
+        let Some((_, css)) = THEMES
+            .iter()
+            .find(|(stem, _)| theme.name == format!("{PREFIX} {stem}"))
+        else {
+            continue;
+        };
+        if theme.code == *css {
+            continue;
+        }
+        theme.code = (*css).to_string();
+        theme.updated_at = store::now();
+        batch.put_in(keys::THEMES, &theme.id, &theme)?;
+        count += 1;
+    }
+    if count > 0 {
+        db.write(batch)?;
+        log::info!("[Themes] Refreshed {count} bundled themes");
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_rewrites_only_stale_bundled_themes() {
+        let dir =
+            std::env::temp_dir().join(format!("hydra-bundled-refresh-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir).unwrap();
+        install(&db).unwrap();
+        assert_eq!(refresh_installed(&db).unwrap(), 0);
+
+        let themes = store::list(&db);
+        let mut nordic = themes
+            .iter()
+            .find(|t| t.name == "Blaidq V2.2 Nordic")
+            .unwrap()
+            .clone();
+        nordic.code = "body { color: red; }".into();
+        store::put(&db, &nordic).unwrap();
+        store::activate(&db, &nordic.id).unwrap();
+        // same name, someone else's: left alone
+        let mut foreign = store::new_custom_theme("Blaidq V2.2 Volt", Some("someone"), None);
+        foreign.code = "x".into();
+        store::put(&db, &foreign).unwrap();
+
+        assert_eq!(refresh_installed(&db).unwrap(), 1);
+        let refreshed = store::get(&db, &nordic.id).unwrap();
+        assert!(refreshed.code.len() > 1000);
+        assert!(refreshed.is_active);
+        assert_eq!(store::get(&db, &foreign.id).unwrap().code, "x");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn install_upserts_by_name_and_keeps_active() {

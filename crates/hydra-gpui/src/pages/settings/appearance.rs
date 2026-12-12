@@ -25,6 +25,7 @@ use crate::theme::{self, hex, white};
 // stays upstream's).
 #[path = "bundled_themes.rs"]
 mod bundled_themes;
+pub(crate) use bundled_themes::refresh_installed as refresh_bundled_themes;
 
 /// `text-transform: capitalize`: each word's first letter in upper case.
 fn capitalize(name: &str) -> String {

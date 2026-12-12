@@ -177,7 +177,12 @@ pub fn init(cx: &mut App) {
         apply_theme(Some(theme), cx);
         return;
     }
-    let theme = store::active(&crate::app::db());
+    let db = crate::app::db();
+    // Fork: installed Blaidq themes take this build's CSS (fixes ship with updates)
+    if let Err(e) = crate::pages::settings::refresh_bundled_themes(&db) {
+        log::warn!("[Themes] couldn't refresh bundled themes: {e}");
+    }
+    let theme = store::active(&db);
     apply_theme(theme, cx);
 }
 

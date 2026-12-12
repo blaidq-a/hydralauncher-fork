@@ -3,6 +3,8 @@
 
 pub(crate) mod account;
 mod appearance;
+// Fork: startup refresh of the installed Blaidq themes
+pub(crate) use appearance::refresh_bundled_themes;
 pub(crate) mod compat;
 mod debrid;
 pub(crate) mod emulation;
