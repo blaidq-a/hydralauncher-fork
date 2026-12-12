@@ -318,6 +318,9 @@ async fn resolve_once(raw: &str) -> DlResult<String> {
 struct Probe {
     #[serde(default)]
     challenge: bool,
+    // Fork: MegaDB redirects invalid/missing-referrer/deleted links to /error.
+    #[serde(default)]
+    error: bool,
     #[serde(default)]
     links: Vec<String>,
     target: Option<Target>,
@@ -341,6 +344,7 @@ fn guarded_script(script: &str) -> String {
         document.querySelector('#challenge-form, #challenge-stage, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"], .cf-turnstile, .g-recaptcha, .h-captcha, iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"]'))
       return {{ challenge: true }};
     if (!/(^|\.)(megadb\.(net|xyz)|steamrip\.com)$/i.test(location.hostname)) return null;
+    if (/^\/error(\/|$)/i.test(location.pathname)) return {{ error: true }};
     return {script};
 }})()"#
     )
@@ -414,7 +418,7 @@ const PROBE_SCRIPT: &str = r##"(() => {
       ["download", () => all.filter((e) => exact.includes(textOf(e)) && !e.closest("nav, header, footer"))],
       ["download", () => Array.from(document.querySelectorAll(
         '#btn_download, #downloadbtn, .download-btn, form[name="F1"] button, form[name="F1"] input[type="submit"]'
-      )).filter((e) => !textOf(e).includes("premium"))],
+      )).filter((e) => !textOf(e).includes("premium") && !textOf(e).startsWith("wait "))],
     ];
 
     for (const rule of rules) {
@@ -547,6 +551,10 @@ async fn resolve_with_browser(page: &dyn Browser, page_url: &str) -> DlResult<St
         };
         if probe.challenge {
             log::warn!("[MegaDB] The page shows a bot check; not automated.");
+            return Err(failed());
+        }
+        if probe.error {
+            log::warn!("[MegaDB] The page returned an error.");
             return Err(failed());
         }
         let mut links = probe
@@ -845,5 +853,27 @@ mod tests {
         assert_eq!(cached(uri), Some(result.url));
         invalidate_cached_url(uri);
         assert_eq!(page.closed.load(Ordering::SeqCst), 2);
+    }
+
+    // Fork: /error pages (e.g. Referrer not allowed, removed file) stop early
+    // instead of waiting for the 60s timeout.
+    #[test]
+    fn scripts_report_megadb_error_pages() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|js| {
+            js.eval::<(), _>(
+                r#"
+                const document = {body: {}, readyState: 'complete', title: 'Error - MegaDB', querySelector: () => null};
+                const location = {hostname: 'megadb.net', pathname: '/error'};
+                const window = {};
+            "#,
+            )
+            .unwrap();
+            let json = js
+                .eval::<String, _>(format!("JSON.stringify({})", guarded_script(PROBE_SCRIPT)))
+                .unwrap();
+            assert!(serde_json::from_str::<Probe>(&json).unwrap().error);
+        });
     }
 }
