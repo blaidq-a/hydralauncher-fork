@@ -212,7 +212,8 @@ impl Fail {
 }
 
 fn network(error: reqwest::Error) -> Fail {
-    Fail::Retryable(error.to_string())
+    // Fork: without the URL, so signed links never reach the error log.
+    Fail::Retryable(error.without_url().to_string())
 }
 
 fn is_retryable(error: &Fail) -> bool {
@@ -1298,7 +1299,10 @@ impl HttpDownloader {
                         if !s.is_paused
                             && !s.is_reconnect_retry
                             && !matches!(error, Fail::RangeUnsupported(_))
-                            && (s.is_stall_retry || is_retryable(&error))
+                            && (s.is_stall_retry
+                                || is_retryable(&error)
+                                // Fork: refusals (429/503) count too, so the cap drops
+                                || matches!(error, Fail::RangeStatus { code, .. } if is_retryable_status(code)))
                         {
                             s.parallel_range_failures += 1;
                             // Fork: halve the connections; one connection only
@@ -1903,11 +1907,10 @@ impl HttpDownloader {
                     let retire_after = tuned.then_some(FORK_REFUSALS_TO_RETIRE);
                     match this
                         .run_range_retrying_refusals(&shared, start, end, &token, &throttle, retire_after)
-                        .await
+                        .await?
                     {
-                        Err(Fail::RangeStatus { code, .. })
-                            if tuned && shared.active.load(Ordering::SeqCst) > 1 =>
-                        {
+                        RangeOutcome::Done => {}
+                        RangeOutcome::Retire(code) => {
                             shared.requeue(start, end);
                             shared.retired.fetch_add(1, Ordering::SeqCst);
                             shared.mark_refused();
@@ -1917,7 +1920,6 @@ impl HttpDownloader {
                             );
                             return Ok(());
                         }
-                        other => other?,
                     }
                 }
             }
@@ -1935,7 +1937,7 @@ impl HttpDownloader {
         token: &CancellationToken,
         throttle: &Throttle,
         retire_after: Option<u32>,
-    ) -> Result<(), Fail> {
+    ) -> Result<RangeOutcome, Fail> {
         let mut refused = 0;
         loop {
             match self.run_range(shared, start, end, token, throttle).await {
@@ -1943,11 +1945,12 @@ impl HttpDownloader {
                     if is_retryable_status(code) && refused < MAX_STATUS_RETRY_ATTEMPTS =>
                 {
                     refused += 1;
-                    // Fork: give the range back after a few refusals.
+                    // Fork: give the range back after a few refusals, while
+                    // another connection is still running (decided here only).
                     if retire_after.is_some_and(|limit| refused >= limit)
                         && shared.active.load(Ordering::SeqCst) > 1
                     {
-                        return Err(Fail::RangeStatus { code, retry_after });
+                        return Ok(RangeOutcome::Retire(code));
                     }
                     shared.mark_refused();
                     let backoff = Duration::from_millis(INITIAL_RETRY_DELAY_MS << (refused - 1));
@@ -1962,7 +1965,7 @@ impl HttpDownloader {
                         _ = token.cancelled() => return Err(Fail::Aborted),
                     }
                 }
-                result => return result,
+                result => return result.map(|()| RangeOutcome::Done),
             }
         }
     }
@@ -2217,6 +2220,14 @@ enum Refresh {
     Refreshed,
     Paused,
     Failed,
+}
+
+// Fork: how a range ended for its connection.
+enum RangeOutcome {
+    Done,
+    /// Refused (this HTTP status) too often: the range goes back to the queue
+    /// and the connection retires.
+    Retire(u16),
 }
 
 struct ParallelRanges {

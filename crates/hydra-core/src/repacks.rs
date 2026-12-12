@@ -112,10 +112,14 @@ fn fork_downloader_for_uri(uri: &str) -> Option<Downloader> {
 
 // Fork: the lower-case host of an http(s) link.
 fn uri_host(uri: &str) -> Option<String> {
-    let rest = uri
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| uri.trim().strip_prefix("http://"))?;
+    let uri = uri.trim();
+    // schemes are case-insensitive (`HTTPS://` is valid)
+    let scheme_end = uri.find("://")?;
+    let scheme = &uri[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let rest = &uri[scheme_end + 3..];
     let authority = rest.split(['/', '?', '#']).next()?;
     let host = authority.rsplit('@').next()?.split(':').next()?;
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
@@ -552,4 +556,24 @@ pub fn uri_for(repack: &Map<String, Value>, downloader: Downloader) -> Option<St
     strings(repack.get("uris"))
         .into_iter()
         .find(|uri| downloaders_for_uri(uri).contains(&downloader))
+}
+
+// Fork: routing of the fork's hosters.
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    #[test]
+    fn routes_fork_hosters() {
+        assert_eq!(downloaders_for_uri("https://megadb.net/abc"), vec![Downloader::MegaDB]);
+        assert_eq!(downloaders_for_uri("HTTPS://MegaDB.xyz/abc"), vec![Downloader::MegaDB]);
+        assert_eq!(downloaders_for_uri("https://www.bzzhr.to/x"), vec![Downloader::Buzzheavier]);
+        assert_eq!(downloaders_for_uri("https://buzzheavier.com/x"), vec![Downloader::Buzzheavier]);
+        assert_eq!(downloaders_for_uri("https://fuckingfast.net/x"), vec![Downloader::Buzzheavier]);
+        assert_eq!(downloaders_for_uri("https://fuckingfast.co/x"), vec![Downloader::FuckingFast]);
+        assert!(downloaders_for_uri("https://notmegadb.net/x").is_empty());
+        assert!(downloaders_for_uri("ftp://megadb.net/x").is_empty());
+        assert_eq!(Downloader::from_i64(100), Some(Downloader::MegaDB));
+        assert_eq!(Downloader::from_i64(101), Some(Downloader::Buzzheavier));
+    }
 }
