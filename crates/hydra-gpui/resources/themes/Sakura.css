@@ -12015,3 +12015,6 @@ body::after {
 .filter-section:where(:not(#big-picture *)) {
   border-radius: 12px;
 }
+.filter-section__content:where(:not(#big-picture *)) {
+  border-radius: 0 0 11px 11px;
+}

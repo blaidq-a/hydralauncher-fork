@@ -422,6 +422,9 @@ fn section_card(
     // or closes, the box is that height times the tween.
     let body = div()
         .relative()
+        // Fork: the card's bottom corners inside its 1px border (GPUI clips
+        // the card to a rectangle, so a square body showed at the corners)
+        .rounded_b(px(11.))
         .bg(hex(theme::DARK_BACKGROUND))
         .when(
             crate::custom_theme::apply::has_background(crate::custom_theme::slot::FILTER_SECTION),
