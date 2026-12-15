@@ -26,10 +26,11 @@ locale files.
     them on the path.
   - Linux: see "Building on Linux" below.
   - macOS: `brew install ffmpeg pkg-config`.
-- The API URLs at build time: copy [`.env.example`](../.env.example) to `.env`
+- The API URLs and analytics settings at build time: copy [`.env.example`](../.env.example) to `.env`
   (gitignored) and fill it in, or set the variables in the environment.
-  hydra-core and hydra-update read them when they compile, so rebuild them
-  (`cargo clean -p hydra-core -p hydra-update`) after changing them.
+  hydra-core, hydra-gpui and hydra-update read them when they compile, so
+  rebuild them (`cargo clean -p hydra-core -p hydra-gpui -p hydra-update`)
+  after changing them.
 
 ### Building on Linux
 
@@ -139,7 +140,8 @@ The **Release** workflow (`.github/workflows/release.yml`, run by hand)
 ships the version in `VERSION`: bump it in
 a pull request first. It builds the shipping packages, uploads them to the
 builds bucket under `neo/releases/<version>/`, signs the manifest
-(`tools/release/manifest.py`) and creates the GitHub release `v<version>`.
+(`tools/release/manifest.py`) and creates the GitHub release `v<version>`
+with the manifest and a copy of the packages.
 Inputs: the channel (`stable`, or `beta` for a prerelease version, which
 only "Get updates early" receives), the rollout schedule (percentages, one
 step per interval; the default `100` ships to everyone at once), whether early access gets it at once, and an optional

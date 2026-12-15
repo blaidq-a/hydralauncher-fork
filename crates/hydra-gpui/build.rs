@@ -1,8 +1,13 @@
 //! Embeds every icon under assets/icons (and every image under
-//! assets/images) so new screens never need a hand-kept list.
+//! assets/images) so new screens never need a hand-kept list, bakes in the
+//! build-time analytics settings (`HYDRA_POSTHOG_TOKEN`,
+//! `HYDRA_ANALYTICS_CONFIG_URL`), and compiles the Windows icon/version
+//! resource.
 
 use std::fmt::Write as _;
 use std::path::Path;
+
+include!("../../tools/build-support/dotenv.rs");
 
 fn collect(dir: &Path, root: &Path, ext: &[&str], out: &mut Vec<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -60,6 +65,13 @@ fn main() {
     code.push_str("];\n");
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("embedded.rs");
     std::fs::write(out, code).unwrap();
+    // Analytics settings live in the app binary rather than `hydra-core`, so
+    // builds with and without analytics (PRs vs `main` on CI) share cached
+    // `hydra-core` and its downstream workspace crates.
+    emit_build_env(
+        Path::new(&manifest),
+        &["HYDRA_POSTHOG_TOKEN", "HYDRA_ANALYTICS_CONFIG_URL"],
+    );
     windows_resource(Path::new(&manifest));
 }
 
@@ -85,8 +97,12 @@ fn windows_resource(manifest: &Path) {
         .collect();
     parts.resize(4, 0);
     let numeric = format!("{},{},{},{}", parts[0], parts[1], parts[2], parts[3]);
+    // CompanyName and LegalCopyright name the publisher the exe is signed as
+    // (tools/package/sign-windows.ps1), so the version info and the
+    // signature agree (LBX-1723). The file is UTF-8, for the copyright sign.
     let rc = format!(
-        r#"1 ICON "{icon}"
+        r#"#pragma code_page(65001)
+1 ICON "{icon}"
 STRINGTABLE
 BEGIN
   2 "Hydra"
@@ -101,10 +117,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "Hydra"
+      VALUE "CompanyName", "HYDRA SOFTWARE LTDA"
       VALUE "FileDescription", "Hydra"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "Hydra"
+      VALUE "LegalCopyright", "Copyright © HYDRA SOFTWARE LTDA"
       VALUE "OriginalFilename", "Hydra Neo.exe"
       VALUE "ProductName", "Hydra"
       VALUE "ProductVersion", "{version}"

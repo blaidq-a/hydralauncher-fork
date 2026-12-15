@@ -213,6 +213,7 @@ fn create(partition: Partition, cx: &mut App) {
         hidden: true,
         overlay: false,
         screen: None,
+        surface: "hoster_page",
         profile: Some(profile),
         on_closed: None,
     };
