@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use serde_json::Value;
 
 use crate::app::{self, tr, tr_with};
 use crate::components::toast::{self, Kind};
-use crate::ui_thread;
+use crate::{shell, ui_thread};
 
 /// Bump this version on each upstream merge.
 pub const UPSTREAM_BASE_VERSION: &str = "5.0.1";
@@ -73,24 +74,46 @@ fn run(marker: &Path) {
         match fetch_highest(&client) {
             Ok(Some(latest)) if should_notify(latest, base, notified) => {
                 let version = format!("{}.{}.{}", latest.0, latest.1, latest.2);
+                show_when_seen(&version);
                 notified = Some(latest);
                 if let Err(error) = fs::write(marker, &version) {
                     log::warn!("Could not save upstream release notice: {error}");
                 }
-                ui_thread::invoke(move |cx| {
-                    toast::show(
-                        Kind::Warning,
-                        tr_with("fork.upstream_notice_title", &[("version", version.into())]),
-                        Some(tr("fork.upstream_notice_message")),
-                        10_000,
-                        cx,
-                    );
-                });
             }
             Ok(_) => {}
             Err(error) => log::warn!("Upstream release check failed: {error}"),
         }
         thread::sleep(Duration::from_secs(6 * 60 * 60));
+    }
+}
+
+/// Shows the notice once the main window has the focus. A start in the tray
+/// (`--hidden`) or a window in the background would otherwise let the toast
+/// expire unseen, and the saved version would keep it from coming back.
+fn show_when_seen(version: &str) {
+    loop {
+        let (sender, receiver) = mpsc::channel();
+        let version = version.to_owned();
+        ui_thread::invoke(move |cx| {
+            let ready = shell::main_window_active(cx) && toast::entity(cx).is_some();
+            if ready {
+                toast::show(
+                    Kind::Warning,
+                    tr_with("fork.upstream_notice_title", &[("version", version.into())]),
+                    Some(tr("fork.upstream_notice_message")),
+                    15_000,
+                    cx,
+                );
+            }
+            let _ = sender.send(ready);
+        });
+        if receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_secs(5));
     }
 }
 
