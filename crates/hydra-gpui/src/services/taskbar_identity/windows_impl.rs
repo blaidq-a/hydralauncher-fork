@@ -27,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, Interface};
 
-const APP_ID: &str = "gg.hydralauncher.neo";
-const APP_NAME: &str = "Hydra";
+const APP_ID: &str = "gg.hydralauncher.fork";
+const LEGACY_APP_ID: &str = "gg.hydralauncher.neo";
+const APP_NAME: &str = "Hydra Fork";
 const WINDOW_SUBCLASS: usize = 1;
 const LONG_PATH_CAPACITY: usize = 32_768;
 const PROPERTIES: [PROPERTYKEY; 4] = [
@@ -71,7 +72,7 @@ fn load_shortcut(path: &HSTRING, mode: STGM) -> windows::core::Result<IShellLink
 }
 
 /// Gives the pinned shortcut to `exe` Hydra's AppUserModel ID. Every pin is
-/// read with `STGM_READ`; only Hydra's own pin, when it lacks the ID, is
+/// read with `STGM_READ`; only Hydra's own pin, when untagged or using our old shared ID, is
 /// opened again to write it. With every pin opened read-write, Kaspersky's
 /// rollback listed the Chrome and Explorer pins as changed by Hydra
 /// (LBX-1723).
@@ -94,7 +95,8 @@ fn update_pin(path: &Path, exe: &[u16]) -> windows::core::Result<()> {
         }
 
         let store: IPropertyStore = shortcut.cast()?;
-        if !store.GetValue(&PKEY_AppUserModel_ID)?.is_empty() {
+        let id = store.GetValue(&PKEY_AppUserModel_ID)?;
+        if !id.is_empty() && id.to_string() != LEGACY_APP_ID {
             return Ok(());
         }
         let shortcut = load_shortcut(&path, STGM_READWRITE)?;
@@ -153,7 +155,8 @@ fn set_relaunch_properties(hwnd: HWND) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Invalid executable path"))?;
     let values = [
         format!("\"{exe}\""),
-        format!("{exe},-1"),
+        // Use the first icon group, just like the installer shortcuts.
+        format!("{exe},0"),
         format!("@{exe},-2"),
         APP_ID.to_owned(),
     ];
@@ -257,6 +260,21 @@ mod tests {
         }
 
         assert_eq!(app_id(&own), APP_ID);
+        for (id, expected) in [(LEGACY_APP_ID, APP_ID), ("custom.id", "custom.id")] {
+            {
+                let path = HSTRING::from(own.as_os_str());
+                let link = load_shortcut(&path, STGM_READWRITE).unwrap();
+                write_string(&link.cast().unwrap(), &PKEY_AppUserModel_ID, id).unwrap();
+                unsafe {
+                    link.cast::<IPersistFile>()
+                        .unwrap()
+                        .Save(&path, true)
+                        .unwrap()
+                };
+            }
+            update_pin(&own, &target).unwrap();
+            assert_eq!(app_id(&own), expected);
+        }
         assert_eq!(std::fs::read(&foreign).unwrap(), foreign_before);
         let _ = std::fs::remove_dir_all(&dir);
     }

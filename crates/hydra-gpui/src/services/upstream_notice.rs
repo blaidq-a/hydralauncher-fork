@@ -16,7 +16,7 @@ use crate::components::toast::{self, Kind};
 use crate::{shell, ui_thread};
 
 /// Bump this version on each upstream merge.
-pub const UPSTREAM_BASE_VERSION: &str = "5.0.2";
+pub const UPSTREAM_BASE_VERSION: &str = "5.0.3";
 
 const RELEASES_URL: &str = "https://api.github.com/repos/hydralauncher/hydra/releases?per_page=20";
 type Version = (u64, u64, u64);
