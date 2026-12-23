@@ -80,6 +80,7 @@ use crate::library::LibraryPage;
 use crate::nav::NavEvent;
 use crate::shell::TITLE_BAR_HEIGHT;
 use crate::theme::{self, ease, ease_out, hex, white};
+use crate::services::upstream_notice;
 use crate::update_indicator::{self, UpdateIndicator};
 
 /// macOS: the traffic lights' column (main.rs puts them 14px in, 20px apart),
@@ -91,6 +92,37 @@ const NAV_ARROW_SIZE: f32 = 28.0;
 const NAV_ARROW_GAP: f32 = 2.0;
 /// The brand area's right inset (the arrows' right edge, like the profile row's).
 const BRAND_RIGHT_INSET: f32 = 17.0;
+// Fork: the upstream release badge; a click opens the release page.
+fn upstream_badge() -> Option<impl IntoElement> {
+    let version = upstream_notice::available()?;
+    let url = upstream_notice::release_url(&version);
+    Some(
+        div()
+            .id("upstream-badge")
+            .occlude()
+            .flex_none()
+            .ml(px(8.))
+            .px(px(8.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(white(0.2))
+            .cursor_pointer()
+            .hover(|s| s.bg(white(0.1)))
+            .map(crate::components::focus::keyboard_button)
+            .whitespace_nowrap()
+            .text_size(px(12.))
+            .text_color(white(1.0))
+            .child(crate::app::tr_with(
+                "fork.upstream_notice_title",
+                &[("version", version.into())],
+            ))
+            .on_click(move |_, _, _| crate::services::checkout::open_external(&url)),
+    )
+}
+
 /// Kept clear between the update indicator and the arrows.
 const UPDATE_ARROWS_CLEARANCE: f32 = 8.0;
 
@@ -305,7 +337,7 @@ fn nav_arrow(id: &'static str, name: &'static str, enabled: bool) -> gpui::State
 /// The feedback button left of Big Picture: an icon in the Big Picture
 /// button's look (0.6 opacity, full with white .1 under the pointer).
 fn feedback_button(route: String) -> impl IntoElement {
-    let el = div()
+    div()
         .id("title-bar-feedback")
         .occlude()
         .map(crate::components::focus::keyboard_button)
@@ -348,8 +380,7 @@ fn feedback_button(route: String) -> impl IntoElement {
                 }
             });
             crate::components::feedback_modal::open(route.clone(), gpu, cx);
-        });
-    crate::components::title_tip::title(el, crate::app::tr("feedback.button"))
+        })
 }
 
 /// The caption buttons: 10px line glyphs in #DADBE1, hover 10% of it
@@ -786,7 +817,9 @@ impl Render for TitleBar {
                     .items_center()
                     .justify_center()
                     .px(px(16.))
-                    .child(field),
+                    .child(field)
+                    // Fork: stays while upstream Hydra is newer than the fork.
+                    .children(upstream_badge()),
             )
             .when(self.signed_in, |bar| {
                 let route = self.route.clone();

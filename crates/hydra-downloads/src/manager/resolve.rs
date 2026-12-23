@@ -17,7 +17,7 @@ use crate::errors::{DlError, DlResult, key};
 use crate::filename::{extract_download_filename, sanitize_filename};
 use crate::http;
 use crate::layout::Download;
-use crate::{hosters, range_state};
+use crate::{connections, hosters, range_state};
 
 /// How long a link the URL check resolved is reused.
 pub(crate) const PREPARED_TTL: Duration = Duration::from_millis(120_000);
@@ -28,9 +28,6 @@ const DEFAULT_REAL_DEBRID_CONNECTIONS: usize = 4;
 const REAL_DEBRID_MAX_CONNECTIONS: usize = 8;
 const GOFILE_RANGE_SIZE: u64 = crate::http::MAX_PARALLEL_RANGE_SIZE;
 // Fork: connections and range size for the fork's hosters (Electron fork values).
-const FORK_HOSTER_CONNECTIONS: usize = 16;
-const BUZZHEAVIER_CONNECTIONS: usize = 32;
-const FORK_HOSTER_RANGE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// A download's direct link, file name and HTTP options.
 #[derive(Clone, Debug, Default)]
@@ -229,7 +226,7 @@ impl Manager {
         let Some(downloader) = downloader_of(download) else {
             return Ok(None);
         };
-        Ok(match downloader {
+        let mut options = match downloader {
             Downloader::Gofile => {
                 let (url, headers) = hosters::gofile::resolve(ctx, &uri).await?;
                 let filename = resolve_filename(resuming, &uri, &url);
@@ -312,26 +309,23 @@ impl Manager {
             Downloader::Torrent | Downloader::Epic => None,
             // Fork: the fork's hosters.
             Downloader::MegaDB | Downloader::Buzzheavier => {
-                let (resolved, connections) = if downloader == Downloader::MegaDB {
-                    (
-                        hosters::megadb::resolve(ctx, &uri).await?,
-                        FORK_HOSTER_CONNECTIONS,
-                    )
+                let resolved = if downloader == Downloader::MegaDB {
+                    hosters::megadb::resolve(ctx, &uri).await?
                 } else {
-                    (
-                        hosters::buzzheavier::resolve(ctx, &uri).await?,
-                        BUZZHEAVIER_CONNECTIONS,
-                    )
+                    hosters::buzzheavier::resolve(ctx, &uri).await?
                 };
                 let filename = resolve_filename(resuming, &uri, &resolved.url);
                 let mut options = JsOptions::new(resolved.url, &path, filename);
                 options.headers = resolved.headers;
-                options.parallel_range_connections =
-                    Some(connections.min(crate::http::MAX_PARALLEL_CONNECTIONS));
-                options.parallel_range_size = Some(FORK_HOSTER_RANGE_SIZE);
                 Some(options)
             }
-        })
+        };
+        if let Some(options) = options.as_mut() {
+            options
+                .parallel_range_connections
+                .get_or_insert_with(|| connections::most_for(downloader));
+        }
+        Ok(options)
     }
 
     /// The first file's link.
@@ -761,6 +755,7 @@ impl Manager {
         }
         let tokens = self.tokens();
         let result = self.runtime.block_on(async {
+            self.assert_downloader_enabled(downloader)?;
             match downloader {
                 Downloader::TorBox => {
                     let token = need(tokens.torbox, key::TORBOX_ACCOUNT_NOT_AUTHORIZED)?;

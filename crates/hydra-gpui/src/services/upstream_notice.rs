@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -16,10 +16,31 @@ use crate::components::toast::{self, Kind};
 use crate::{shell, ui_thread};
 
 /// Bump this version on each upstream merge.
-pub const UPSTREAM_BASE_VERSION: &str = "5.0.3";
+pub const UPSTREAM_BASE_VERSION: &str = "5.0.4";
 
 const RELEASES_URL: &str = "https://api.github.com/repos/hydralauncher/hydra/releases?per_page=20";
 type Version = (u64, u64, u64);
+
+/// The newer upstream version, for the title bar's badge.
+static AVAILABLE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn available() -> Option<String> {
+    AVAILABLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub fn release_url(version: &str) -> String {
+    format!("https://github.com/hydralauncher/hydra/releases/tag/v{version}")
+}
+
+/// Keeps the badge up until a build based on `latest` runs.
+fn publish(latest: Version) {
+    let version = format!("{}.{}.{}", latest.0, latest.1, latest.2);
+    *AVAILABLE.lock().unwrap_or_else(PoisonError::into_inner) = Some(version);
+    ui_thread::invoke(|cx| cx.refresh_windows());
+}
 
 pub fn init(_cx: &mut App) {
     if hydra_core::test_mode::skip("upstream release check")
@@ -70,8 +91,19 @@ fn run(marker: &Path) {
         }
     };
 
+    // the saved version brings the badge back at once, also offline
+    if let Some(saved) = notified.filter(|&saved| saved > base) {
+        publish(saved);
+    }
+
     loop {
-        match fetch_highest(&client) {
+        let fetched = fetch_highest(&client);
+        if let Ok(Some(latest)) = &fetched
+            && *latest > base
+        {
+            publish(*latest);
+        }
+        match fetched {
             Ok(Some(latest)) if should_notify(latest, base, notified) => {
                 let version = format!("{}.{}.{}", latest.0, latest.1, latest.2);
                 show_when_seen(&version);

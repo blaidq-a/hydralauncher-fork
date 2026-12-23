@@ -1,20 +1,18 @@
 //! The HTTP downloader: one file over HTTP.
 //!
 //! - Retries network errors (10 attempts, 1s doubling to 15s), transient
-//!   statuses (408/429/5xx: 4 attempts, honouring Retry-After up to 20s) and
+//!   statuses (408/429/5xx: 4 attempts, honouring Retry-After up to 60s) and
 //!   reads that stall for 30s; a refresh hook gets a new link on 401/403/404.
 //! - Resumes from the saved bytes (Range + If-Range with a strong validator),
 //!   re-reading a 64 KiB overlap to verify it when the server can't prove
 //!   the file didn't change.
-//! - Large files with a strong validator download as 8 MiB byte ranges over
-//!   4 connections; the saved ranges are checkpointed every second
-//!   ([`crate::range_state`]) so a pause or crash resumes them.
+//! - Large files with a strong validator download as byte ranges over several
+//!   connections ([`parallel`]); the saved ranges are checkpointed every
+//!   second ([`crate::range_state`]) so a pause or crash resumes them.
 
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,13 +20,18 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response, StatusCode};
 use tokio_util::sync::CancellationToken;
 
+use crate::connections::MOST_BY_DEFAULT;
 use crate::filename;
 use crate::range_state::{self, RangeState};
 use crate::throttle::Throttle;
 
+mod parallel;
+
+use parallel::ParallelRanges;
+
 const MAX_RETRY_ATTEMPTS: u32 = 10;
 const MAX_STATUS_RETRY_ATTEMPTS: u32 = 4;
-const MAX_RETRY_AFTER: Duration = Duration::from_millis(20_000);
+const MAX_RETRY_AFTER: Duration = Duration::from_millis(60_000);
 const INITIAL_RETRY_DELAY_MS: u64 = 1000;
 const MAX_RETRY_DELAY_MS: u64 = 15_000;
 const STALL_TIMEOUT: Duration = Duration::from_millis(30_000);
@@ -41,21 +44,9 @@ const MAX_RESTARTS_FROM_ZERO: u32 = 3;
 const RETRYABLE_HTTP_STATUS: [u16; 6] = [408, 429, 500, 502, 503, 504];
 
 pub const PARALLEL_RANGE_SIZE: u64 = 8 * 1024 * 1024;
-pub const PARALLEL_RANGE_COUNT: usize = 4;
 pub const MAX_PARALLEL_RANGE_SIZE: u64 = 256 * 1024 * 1024;
-const PARALLEL_RANGE_FAILURE_LIMIT: u32 = 2;
 // Fork: up to 32 connections (Buzzheavier); upstream allows 16.
-pub(crate) const MAX_PARALLEL_CONNECTIONS: usize = 32;
-// Fork: tuning for downloads with more connections than the default.
-/// New connections open this far apart.
-const FORK_CONNECTION_STAGGER: Duration = Duration::from_millis(500);
-/// A connection refused this many times retires while others keep going.
-const FORK_REFUSALS_TO_RETIRE: u32 = 2;
-/// A retired connection comes back after this long without a refusal.
-const FORK_READD_AFTER_QUIET: Duration = Duration::from_millis(15_000);
-/// Bytes a connection buffers before writing them to disk.
-const FORK_WRITE_BUFFER: usize = 2 * 1024 * 1024;
-const RANGE_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
+const MAX_PARALLEL_CONNECTIONS: usize = 32;
 const STALE_SPEED_AFTER: Duration = Duration::from_millis(3000);
 const STRONG_LAST_MODIFIED_AGE_MS: i64 = 60_000;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -94,6 +85,7 @@ pub struct Options {
     pub allow_parallel_ranges: bool,
     pub parallel_range_size: Option<u64>,
     pub probe_unbounded_range: bool,
+    /// The most connections at once; the download uses as many as help it.
     pub parallel_range_connections: Option<usize>,
     pub max_parallel_ranges: Option<usize>,
     pub preserve_filename: bool,
@@ -511,9 +503,6 @@ fn clamp_progress(progress: f64) -> f64 {
 struct State {
     options: Option<Options>,
     attempt: Option<CancellationToken>,
-    // Fork: set when cancel(true) deletes the partial file, so winding-down
-    // range workers don't write the old range state back.
-    discard: Option<DiscardFlag>,
     resolved_filename: Option<String>,
     output_file: Option<PathBuf>,
 
@@ -532,7 +521,6 @@ struct State {
     attempt_bytes_received: u64,
     restart_count: u32,
     pending_read_since: Option<Instant>,
-    pending_range_reads: HashMap<u64, Instant>,
     is_paused: bool,
     is_stall_retry: bool,
     is_reconnecting: bool,
@@ -543,10 +531,6 @@ struct State {
     recover_speed_last_update: Option<Instant>,
     recover_bytes_at_last_update: u64,
     parallel_ranges_disabled: bool,
-    parallel_range_failures: u32,
-    // Fork: connection cap after failures (halved each time instead of
-    // dropping straight to one connection).
-    parallel_connection_cap: Option<usize>,
     resource_validator: Option<String>,
     saved_range_state: Option<RangeState>,
     verify_unvalidated_resume_overlap: bool,
@@ -669,11 +653,20 @@ impl Default for HttpDownloader {
 
 impl HttpDownloader {
     pub fn new() -> HttpDownloader {
-        let client = Client::builder()
+        HttpDownloader::with_client(HttpDownloader::client())
+    }
+
+    /// The HTTP client of one or more downloaders.
+    pub fn client() -> Client {
+        Client::builder()
             .http1_only()
             .connect_timeout(Duration::from_secs(30))
             .build()
-            .expect("HTTP client");
+            .expect("HTTP client")
+    }
+
+    /// Downloaders with the same client reuse each other's open connections.
+    pub fn with_client(client: Client) -> HttpDownloader {
         HttpDownloader {
             inner: Arc::new(Inner {
                 client,
@@ -741,7 +734,7 @@ impl HttpDownloader {
         let result = async {
             loop {
                 let token = CancellationToken::new();
-                let (options, discard) = {
+                let options = {
                     let mut s = self.lock();
                     if s.is_paused {
                         return Ok(());
@@ -750,13 +743,12 @@ impl HttpDownloader {
                         return Ok(());
                     };
                     s.attempt = Some(token.clone());
-                    let discard = s.discard.get_or_insert_with(DiscardFlag::default).clone();
                     s.phase = Phase::Active;
                     s.is_downloading = true;
                     s.is_stall_retry = false;
                     s.pending_read_since = None;
                     s.attempt_bytes_received = 0;
-                    (options, discard)
+                    options
                 };
                 let stall = self.start_stall_detection(token.clone());
                 let attempt = async {
@@ -788,7 +780,6 @@ impl HttpDownloader {
                         options.save_path.clone(),
                         used_fallback,
                         token.clone(),
-                        discard.clone(),
                     ))
                     .await
                 }
@@ -836,12 +827,7 @@ impl HttpDownloader {
                 if s.phase != Phase::Active || s.is_paused || s.is_stall_retry {
                     continue;
                 }
-                let pending = s
-                    .pending_read_since
-                    .into_iter()
-                    .chain(s.pending_range_reads.values().copied())
-                    .min();
-                if let Some(since) = pending
+                if let Some(since) = s.pending_read_since
                     && since.elapsed() > STALL_TIMEOUT
                 {
                     log::info!(
@@ -1146,7 +1132,6 @@ impl HttpDownloader {
         save_path: PathBuf,
         used_fallback: bool,
         token: CancellationToken,
-        discard: DiscardFlag,
     ) -> Result<(), Fail> {
         let options = self.lock().options.clone().ok_or(Fail::Aborted)?;
         if let Some(saved) = self.lock().saved_range_state.clone()
@@ -1264,7 +1249,6 @@ impl HttpDownloader {
                 log::info!("[JsHttpDownloader] Downloading {total} bytes with saved byte ranges");
                 let previous_bytes = self.lock().bytes_downloaded;
                 let disabled = self.lock().parallel_ranges_disabled;
-                let connection_cap = self.lock().parallel_connection_cap;
                 let result = self
                     .download_parallel_ranges(ParallelRanges {
                         url: url.clone(),
@@ -1278,11 +1262,9 @@ impl HttpDownloader {
                         connections: if disabled {
                             1
                         } else {
-                            let requested = options
+                            options
                                 .parallel_range_connections
-                                .unwrap_or(PARALLEL_RANGE_COUNT);
-                            // Fork: the cap after failures.
-                            connection_cap.map_or(requested, |cap| requested.min(cap))
+                                .unwrap_or(MOST_BY_DEFAULT)
                         },
                         max_ranges: if disabled {
                             usize::MAX
@@ -1290,7 +1272,6 @@ impl HttpDownloader {
                             options.max_parallel_ranges.unwrap_or(usize::MAX)
                         },
                         token: token.clone(),
-                        discard: discard.clone(),
                         throttle: options
                             .throttle
                             .clone()
@@ -1298,40 +1279,9 @@ impl HttpDownloader {
                         before_complete: options.before_complete.clone(),
                     })
                     .await;
-                self.lock().pending_range_reads.clear();
                 let complete = match result {
                     Ok(complete) => complete,
                     Err(error) => {
-                        let mut s = self.lock();
-                        if !s.is_paused
-                            && !s.is_reconnect_retry
-                            && !matches!(error, Fail::RangeUnsupported(_))
-                            && (s.is_stall_retry
-                                || is_retryable(&error)
-                                // Fork: refusals (429/503) count too, so the cap drops
-                                || matches!(error, Fail::RangeStatus { code, .. } if is_retryable_status(code)))
-                        {
-                            s.parallel_range_failures += 1;
-                            // Fork: halve the connections; one connection only
-                            // once halving reaches it.
-                            let requested = options
-                                .parallel_range_connections
-                                .unwrap_or(PARALLEL_RANGE_COUNT);
-                            if requested > PARALLEL_RANGE_COUNT {
-                                let cap =
-                                    (s.parallel_connection_cap.unwrap_or(requested) / 2).max(1);
-                                s.parallel_connection_cap = Some(cap);
-                                log::info!(
-                                    "[JsHttpDownloader] Parallel ranges failed; retrying with {cap} connections"
-                                );
-                                if cap == 1 {
-                                    s.parallel_ranges_disabled = true;
-                                }
-                            } else if s.parallel_range_failures >= PARALLEL_RANGE_FAILURE_LIMIT {
-                                s.parallel_ranges_disabled = true;
-                            }
-                        }
-                        drop(s);
                         let committed = range_state::downloaded_bytes(&actual).unwrap_or(0);
                         let saved = range_state::read(&actual).ok().flatten();
                         let mut s = self.lock();
@@ -1361,9 +1311,9 @@ impl HttpDownloader {
                     s.reset_speed_tracking();
                     build_request_headers(&s, &header_pairs(&request_headers), next_byte)
                 };
-                return Box::pin(self.execute(
-                    url, headers, actual, next_byte, save_path, false, token, discard,
-                ))
+                return Box::pin(
+                    self.execute(url, headers, actual, next_byte, save_path, false, token),
+                )
                 .await;
             }
             if response.status() == StatusCode::PARTIAL_CONTENT && !full_range_response {
@@ -1719,399 +1669,6 @@ impl HttpDownloader {
 
     // ---- parallel byte ranges
 
-    async fn download_parallel_ranges(&self, job: ParallelRanges) -> Result<bool, Fail> {
-        let ParallelRanges {
-            url,
-            headers,
-            first,
-            file,
-            start_byte,
-            total,
-            range_size,
-            resource_id,
-            connections,
-            max_ranges,
-            token,
-            discard,
-            throttle,
-            before_complete,
-        } = job;
-        let Some(validator) = strong_validator(&first) else {
-            return Err(Fail::RangeUnsupported(
-                "The download server did not provide a byte-range validator".into(),
-            ));
-        };
-        let saved = range_state::read(&file).map_err(Fail::Other)?;
-        let resource = range_state::resource_id(resource_id.as_deref());
-        if let Some(saved) = saved.as_ref()
-            && (saved.total != total
-                || saved.validator != validator
-                || saved.resource_id != resource)
-        {
-            return Err(Fail::other(
-                "The download resource changed. Keeping the saved partial file.",
-            ));
-        }
-        if range_size == 0
-            || range_size > MAX_SAFE_INTEGER
-            || connections == 0
-            || connections > MAX_PARALLEL_CONNECTIONS
-            || max_ranges == 0
-        {
-            return Err(Fail::other("Invalid parallel download limits"));
-        }
-        let state = saved.unwrap_or(RangeState {
-            version: 1,
-            total,
-            validator: validator.clone(),
-            resource_id: resource,
-            ranges: if start_byte > 0 {
-                vec![[0, start_byte]]
-            } else {
-                Vec::new()
-            },
-        });
-        let mut jobs: Vec<(u64, u64)> = Vec::new();
-        'gaps: for [start, end] in range_state::missing(&state) {
-            let mut offset = start;
-            while offset < end {
-                if jobs.len() >= max_ranges {
-                    break 'gaps;
-                }
-                let next = (offset + range_size).min(end);
-                jobs.push((offset, next - 1));
-                offset = next;
-            }
-        }
-        let handle = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&file)
-            .map_err(|e| Fail::Other(e.to_string()))?;
-        let shared = Arc::new(RangeShared {
-            state: Mutex::new(state),
-            file: Mutex::new(handle),
-            path: file.clone(),
-            last_checkpoint: Mutex::new(Instant::now()),
-            checkpoint: tokio::sync::Mutex::new(()),
-            first: Mutex::new(Some(first)),
-            next_job: AtomicUsize::new(0),
-            jobs,
-            requeued: Mutex::new(Vec::new()),
-            active: AtomicUsize::new(0),
-            retired: AtomicUsize::new(0),
-            last_refusal: Mutex::new(Instant::now()),
-            url,
-            headers,
-            validator,
-            total,
-            discard,
-        });
-        let result = async {
-            shared.persist().await?;
-            let workers = connections.min(shared.jobs.len());
-            // Fork: stagger connection opens and retire refused connections
-            // only when this download asked for more than the default.
-            let tuned = connections > PARALLEL_RANGE_COUNT;
-            let mut set = tokio::task::JoinSet::new();
-            for index in 0..workers {
-                let delay = if tuned {
-                    FORK_CONNECTION_STAGGER * index as u32
-                } else {
-                    Duration::ZERO
-                };
-                self.spawn_range_worker(&mut set, &shared, &token, &throttle, delay, tuned);
-            }
-            let mut first_error = None;
-            let mut readd = tokio::time::interval(Duration::from_millis(1000));
-            readd.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                let joined = tokio::select! {
-                    joined = set.join_next() => joined,
-                    _ = readd.tick(), if tuned && first_error.is_none() => {
-                        // Fork: bring a retired connection back after a quiet spell.
-                        if shared.retired.load(Ordering::SeqCst) > 0
-                            && shared.quiet_for() >= FORK_READD_AFTER_QUIET
-                            && shared.has_work()
-                        {
-                            shared.retired.fetch_sub(1, Ordering::SeqCst);
-                            shared.mark_refused();
-                            log::info!(
-                                "[JsHttpDownloader] Re-adding a connection ({} active)",
-                                shared.active.load(Ordering::SeqCst) + 1
-                            );
-                            self.spawn_range_worker(&mut set, &shared, &token, &throttle, Duration::ZERO, tuned);
-                        }
-                        continue;
-                    }
-                };
-                let Some(joined) = joined else { break };
-                let outcome = joined.unwrap_or_else(|e| Err(Fail::Other(e.to_string())));
-                if let Err(error) = outcome
-                    && first_error.is_none()
-                {
-                    // the other ranges stop too
-                    token.cancel();
-                    first_error = Some(error);
-                }
-                // Fork: work requeued by a retired connection with nobody left to take it.
-                if first_error.is_none() && set.is_empty() && shared.has_work() {
-                    shared.retired.store(0, Ordering::SeqCst);
-                    self.spawn_range_worker(&mut set, &shared, &token, &throttle, Duration::ZERO, false);
-                }
-            }
-            match first_error {
-                Some(error) => Err(error),
-                None => Ok(range_state::missing(&shared.state.lock().unwrap()).is_empty()),
-            }
-        }
-        .await;
-        let persisted = shared.persist().await;
-        let done = range_state::missing(&shared.state.lock().unwrap()).is_empty();
-        let complete = match (result, persisted) {
-            (Err(error), _) => return Err(error),
-            (Ok(_), Err(error)) => return Err(error),
-            (Ok(complete), Ok(())) => complete,
-        };
-        if done {
-            if let Some(hook) = before_complete {
-                hook(&file).map_err(Fail::Other)?;
-            }
-            range_state::remove(&file);
-        }
-        Ok(complete)
-    }
-
-    // Fork: one connection pulling ranges until none are left. A tuned
-    // connection refused twice retires (its range goes back to the queue) as
-    // long as another connection is still running.
-    fn spawn_range_worker(
-        &self,
-        set: &mut tokio::task::JoinSet<Result<(), Fail>>,
-        shared: &Arc<RangeShared>,
-        token: &CancellationToken,
-        throttle: &Arc<Throttle>,
-        delay: Duration,
-        tuned: bool,
-    ) {
-        let shared = shared.clone();
-        let this = self.clone();
-        let token = token.clone();
-        let throttle = throttle.clone();
-        shared.active.fetch_add(1, Ordering::SeqCst);
-        set.spawn(async move {
-            let result = async {
-                if !delay.is_zero() {
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
-                        _ = token.cancelled() => return Err(Fail::Aborted),
-                    }
-                }
-                loop {
-                    if token.is_cancelled() {
-                        return Err(Fail::Aborted);
-                    }
-                    let Some((start, end)) = shared.take_job() else {
-                        return Ok(());
-                    };
-                    let retire_after = tuned.then_some(FORK_REFUSALS_TO_RETIRE);
-                    match this
-                        .run_range_retrying_refusals(&shared, start, end, &token, &throttle, retire_after)
-                        .await?
-                    {
-                        RangeOutcome::Done => {}
-                        RangeOutcome::Retire(code) => {
-                            shared.requeue(start, end);
-                            shared.retired.fetch_add(1, Ordering::SeqCst);
-                            shared.mark_refused();
-                            log::info!(
-                                "[JsHttpDownloader] Dropping a connection after HTTP {code}; {} keep going",
-                                shared.active.load(Ordering::SeqCst) - 1
-                            );
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            .await;
-            shared.active.fetch_sub(1, Ordering::SeqCst);
-            result
-        });
-    }
-
-    async fn run_range_retrying_refusals(
-        &self,
-        shared: &RangeShared,
-        start: u64,
-        end: u64,
-        token: &CancellationToken,
-        throttle: &Throttle,
-        retire_after: Option<u32>,
-    ) -> Result<RangeOutcome, Fail> {
-        let mut refused = 0;
-        loop {
-            match self.run_range(shared, start, end, token, throttle).await {
-                Err(Fail::RangeStatus { code, retry_after })
-                    if is_retryable_status(code) && refused < MAX_STATUS_RETRY_ATTEMPTS =>
-                {
-                    refused += 1;
-                    // Fork: give the range back after a few refusals, while
-                    // another connection is still running (decided here only).
-                    if retire_after.is_some_and(|limit| refused >= limit)
-                        && shared.active.load(Ordering::SeqCst) > 1
-                    {
-                        return Ok(RangeOutcome::Retire(code));
-                    }
-                    shared.mark_refused();
-                    let backoff = Duration::from_millis(INITIAL_RETRY_DELAY_MS << (refused - 1));
-                    let delay = parse_retry_after(retry_after.as_deref())
-                        .map_or(backoff, |d| d.clamp(backoff, MAX_RETRY_AFTER));
-                    log::info!(
-                        "[JsHttpDownloader] Range {start}-{end} refused (HTTP {code}). Retry {refused}/{MAX_STATUS_RETRY_ATTEMPTS} in {}ms; other ranges continue",
-                        delay.as_millis()
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
-                        _ = token.cancelled() => return Err(Fail::Aborted),
-                    }
-                }
-                result => return result.map(|()| RangeOutcome::Done),
-            }
-        }
-    }
-
-    async fn run_range(
-        &self,
-        shared: &RangeShared,
-        start: u64,
-        end: u64,
-        token: &CancellationToken,
-        throttle: &Throttle,
-    ) -> Result<(), Fail> {
-        if token.is_cancelled() {
-            return Err(Fail::Aborted);
-        }
-        let first = {
-            let mut first = shared.first.lock().unwrap();
-            let matches = first
-                .as_ref()
-                .is_some_and(|f| range_total(f, start, end) == Some(shared.total));
-            if matches { first.take() } else { None }
-        };
-        let mut response = match first {
-            Some(response) => response,
-            None => {
-                let mut headers = shared.headers.clone();
-                headers.insert(
-                    "range",
-                    HeaderValue::from_str(&format!("bytes={start}-{end}")).unwrap(),
-                );
-                headers.insert(
-                    "if-range",
-                    HeaderValue::from_str(&shared.validator)
-                        .map_err(|e| Fail::Other(e.to_string()))?,
-                );
-                self.lock()
-                    .pending_range_reads
-                    .insert(start, Instant::now());
-                let sent = tokio::select! {
-                    r = self.inner.client.get(&shared.url).headers(headers).send() => r.map_err(network),
-                    _ = token.cancelled() => Err(Fail::Aborted),
-                };
-                self.lock().pending_range_reads.remove(&start);
-                sent?
-            }
-        };
-        if range_total(&response, start, end) != Some(shared.total)
-            || strong_validator(&response).as_deref() != Some(shared.validator.as_str())
-        {
-            if response.status().as_u16() >= 400 {
-                return Err(Fail::RangeStatus {
-                    code: response.status().as_u16(),
-                    retry_after: header(&response, "retry-after").map(str::to_string),
-                });
-            }
-            return Err(Fail::RangeUnsupported(
-                "The download server stopped serving matching byte ranges".into(),
-            ));
-        }
-        let expected = end - start + 1;
-        let mut received: u64 = 0;
-        // Fork: buffered bytes not yet on disk, starting at `start + flushed`.
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut flushed: u64 = 0;
-        let result: Result<(), Fail> = async {
-            loop {
-                self.lock()
-                    .pending_range_reads
-                    .insert(start, Instant::now());
-                let chunk = tokio::select! {
-                    c = response.chunk() => c.map_err(network),
-                    _ = token.cancelled() => Err(Fail::Aborted),
-                };
-                self.lock().pending_range_reads.remove(&start);
-                let Some(chunk) = chunk? else { break };
-                if received + chunk.len() as u64 > expected {
-                    return Err(Fail::RangeUnsupported(
-                        "The server sent more data than the requested byte range".into(),
-                    ));
-                }
-                if !self.lock().is_paused {
-                    throttle.wait(chunk.len(), token).await;
-                }
-                if token.is_cancelled() {
-                    return Err(Fail::Aborted);
-                }
-                // Fork: batch writes (a write per network chunk was a syscall
-                // and a lock per ~16 KiB across every connection).
-                buffer.extend_from_slice(&chunk);
-                received += chunk.len() as u64;
-                if buffer.len() >= FORK_WRITE_BUFFER {
-                    shared
-                        .write_at(start + flushed, std::mem::take(&mut buffer))
-                        .await?;
-                    flushed = received;
-                }
-                {
-                    let mut s = self.lock();
-                    s.url_refresh_attempted = false;
-                    s.attempt_bytes_received += chunk.len() as u64;
-                    s.bytes_downloaded += chunk.len() as u64;
-                    s.is_reconnecting = false;
-                    s.update_speed();
-                }
-                let due = {
-                    let mut last = shared.last_checkpoint.lock().unwrap();
-                    if last.elapsed() >= RANGE_CHECKPOINT_INTERVAL {
-                        *last = Instant::now();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if due {
-                    shared.persist().await?;
-                }
-                if token.is_cancelled() {
-                    return Err(Fail::Aborted);
-                }
-            }
-            Ok(())
-        }
-        .await;
-        // Fork: keep what arrived, also when the range stopped early.
-        if !buffer.is_empty() && !matches!(result, Err(Fail::Aborted)) {
-            shared.write_at(start + flushed, buffer).await?;
-        }
-        result?;
-        if received != expected {
-            return Err(Fail::Retryable(
-                "Byte range ended before its expected size".into(),
-            ));
-        }
-        Ok(())
-    }
-
     // ---- control
 
     pub fn set_reconnecting(&self, value: bool) {
@@ -2166,10 +1723,6 @@ impl HttpDownloader {
         s.pending_read_since = None;
         if let Some(token) = s.attempt.take() {
             token.cancel();
-        }
-        // Fork: before the files go, so no later checkpoint recreates them.
-        if delete_file && let Some(discard) = s.discard.take() {
-            discard.set();
         }
         if delete_file
             && s.phase != Phase::Complete
@@ -2238,163 +1791,6 @@ enum Refresh {
     Failed,
 }
 
-// Fork: how a range ended for its connection.
-enum RangeOutcome {
-    Done,
-    /// Refused (this HTTP status) too often: the range goes back to the queue
-    /// and the connection retires.
-    Retire(u16),
-}
-
-struct ParallelRanges {
-    url: String,
-    headers: HeaderMap,
-    first: Response,
-    file: PathBuf,
-    start_byte: u64,
-    total: u64,
-    range_size: u64,
-    resource_id: Option<String>,
-    connections: usize,
-    max_ranges: usize,
-    token: CancellationToken,
-    discard: DiscardFlag,
-    throttle: Arc<Throttle>,
-    before_complete: Option<BeforeComplete>,
-}
-
-// Fork: shared "this download was cancelled and deleted" flag. A checkpoint
-// holds the lock while it saves, so it either finishes before cancel deletes
-// the range state or sees the flag and saves nothing.
-#[derive(Clone, Default)]
-struct DiscardFlag(Arc<Mutex<bool>>);
-
-impl DiscardFlag {
-    fn set(&self) {
-        *self.0.lock().unwrap() = true;
-    }
-}
-
-struct RangeShared {
-    state: Mutex<RangeState>,
-    file: Mutex<File>,
-    path: PathBuf,
-    last_checkpoint: Mutex<Instant>,
-    /// Checkpoints run one at a time.
-    checkpoint: tokio::sync::Mutex<()>,
-    first: Mutex<Option<Response>>,
-    next_job: AtomicUsize,
-    jobs: Vec<(u64, u64)>,
-    // Fork: ranges handed back by retired connections, running and retired
-    // connections, and the last refusal.
-    requeued: Mutex<Vec<(u64, u64)>>,
-    active: AtomicUsize,
-    retired: AtomicUsize,
-    last_refusal: Mutex<Instant>,
-    url: String,
-    headers: HeaderMap,
-    validator: String,
-    total: u64,
-    discard: DiscardFlag,
-}
-
-impl RangeShared {
-    // Fork: a requeued range first, then the next new one.
-    fn take_job(&self) -> Option<(u64, u64)> {
-        if let Some(job) = self.requeued.lock().unwrap().pop() {
-            return Some(job);
-        }
-        let index = self.next_job.fetch_add(1, Ordering::SeqCst);
-        self.jobs.get(index).copied()
-    }
-
-    // Fork: true while a range is waiting for a connection.
-    fn has_work(&self) -> bool {
-        !self.requeued.lock().unwrap().is_empty()
-            || self.next_job.load(Ordering::SeqCst) < self.jobs.len()
-    }
-
-    // Fork: queue the part of `start..=end` that is not saved yet.
-    fn requeue(&self, start: u64, end: u64) {
-        let gaps = range_state::missing(&self.state.lock().unwrap());
-        let mut queue = self.requeued.lock().unwrap();
-        for [gap_start, gap_end] in gaps {
-            let from = gap_start.max(start);
-            let to = gap_end.min(end + 1);
-            if from < to {
-                queue.push((from, to - 1));
-            }
-        }
-    }
-
-    fn mark_refused(&self) {
-        *self.last_refusal.lock().unwrap() = Instant::now();
-    }
-
-    fn quiet_for(&self) -> Duration {
-        self.last_refusal.lock().unwrap().elapsed()
-    }
-
-    // Fork: write `bytes` at `offset` off the async runtime, then mark them saved.
-    async fn write_at(&self, offset: u64, bytes: Vec<u8>) -> Result<(), Fail> {
-        let file = self
-            .file
-            .lock()
-            .unwrap()
-            .try_clone()
-            .map_err(|e| Fail::Other(e.to_string()))?;
-        let len = bytes.len() as u64;
-        tokio::task::spawn_blocking(move || write_all_at(&file, &bytes, offset))
-            .await
-            .map_err(|e| Fail::Other(e.to_string()))?
-            .map_err(|_| Fail::other("Could not write the downloaded byte range"))?;
-        range_state::mark_saved(&mut self.state.lock().unwrap(), offset, offset + len);
-        Ok(())
-    }
-
-    /// fsync the file, then save the ranges written so far.
-    async fn persist(&self) -> Result<(), Fail> {
-        let _serial = self.checkpoint.lock().await;
-        let snapshot = self.state.lock().unwrap().clone();
-        self.sync_without_file_lock().await?;
-        let discarded = self.discard.0.lock().unwrap();
-        if *discarded {
-            return Ok(());
-        }
-        range_state::save(&self.path, &snapshot).map_err(Fail::Other)
-    }
-
-    async fn sync_without_file_lock(&self) -> Result<(), Fail> {
-        let file = self.file.lock().unwrap().try_clone();
-        let file = file.map_err(|e| Fail::Other(e.to_string()))?;
-        tokio::task::spawn_blocking(move || file.sync_data())
-            .await
-            .map_err(|e| Fail::Other(e.to_string()))?
-            .map_err(|e| Fail::Other(e.to_string()))
-    }
-}
-
-// Fork: positional write (no shared file cursor, so connections don't race).
-#[cfg(windows)]
-fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !bytes.is_empty() {
-        let written = file.seek_write(bytes, offset)?;
-        if written == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        bytes = &bytes[written..];
-        offset += written as u64;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(bytes, offset)
-}
-
 fn build_request_headers(s: &State, headers: &[(String, String)], start_byte: u64) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in headers {
@@ -2449,3 +1845,6 @@ fn verify_prefix_chunk(file: &mut File, remote: &[u8], offset: u64) -> Result<()
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
